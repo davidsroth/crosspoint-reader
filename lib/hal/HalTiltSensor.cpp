@@ -90,11 +90,13 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     _isAwake = wake();
     _candidateOrientation = 0xFF;
     _candidateSinceMs = 0;
+    _gravityFilterInit = false;
     return;
   } else if (!wantAwake && _isAwake) {
     _isAwake = !deepSleep();
     _candidateOrientation = 0xFF;
     _candidateSinceMs = 0;
+    _gravityFilterInit = false;
     return;
   }
 
@@ -124,43 +126,69 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     const float ax = sample.ax;
     const float ay = sample.ay;
     const float az = sample.az;
-    const float absX = fabsf(ax);
-    const float absY = fabsf(ay);
-    const float absZ = fabsf(az);
 
-    if ((now - _lastAccelLogMs) >= 1500) {
-      _lastAccelLogMs = now;
-      LOG_INF("IMU", "accel ax=%.2f ay=%.2f az=%.2f orient=%u", ax, ay, az, orientation);
-    }
-
-    // Flat-table deadzone + clear dominant gravity axis with hysteresis.
-    // On Picco's QMI8658: flat face-up has az ~= -0.98g; tilting Portrait top up gives ay > 0;
-    // right-hand rule puts +X along Portrait left edge (up in LANDSCAPE_CW).
-    uint8_t detected = 0xFF;
-    constexpr float kFlatZMax = 0.90f;
-    constexpr float kAxisMin = 0.36f;
-    constexpr float kAxisRatio = 1.65f;
-    if (absZ < kFlatZMax) {
-      if (absY >= kAxisMin && absY >= absX * kAxisRatio) {
-        detected = (ay > 0.0f) ? CrossPointOrientation::PORTRAIT : CrossPointOrientation::INVERTED;
-      } else if (absX >= kAxisMin && absX >= absY * kAxisRatio) {
-        detected = (ax > 0.0f) ? CrossPointOrientation::LANDSCAPE_CW : CrossPointOrientation::LANDSCAPE_CCW;
-      }
-    }
-
-    if (detected != 0xFF && detected != orientation) {
-      if (detected != _candidateOrientation) {
-        _candidateOrientation = detected;
-        _candidateSinceMs = now;
-      } else if ((now - _candidateSinceMs) >= AUTO_ROTATE_HOLD_MS) {
-        _autoRotateOrientation = detected;
-        _autoRotatePending = true;
-        _candidateOrientation = 0xFF;
-        _hadActivity = true;
-        LOG_INF("IMU", "Auto-rotate -> %u (ax=%.2f ay=%.2f az=%.2f)", detected, ax, ay, az);
-      }
-    } else {
+    // Reject transient hand movement / shakes: only trust samples near 1g total acceleration.
+    const float mag2 = ax * ax + ay * ay + az * az;
+    const bool steadyGravity = (mag2 >= 0.70f && mag2 <= 1.35f);
+    if (!steadyGravity) {
       _candidateOrientation = 0xFF;
+      _candidateSinceMs = 0;
+    } else {
+      if (!_gravityFilterInit) {
+        _filtAx = ax;
+        _filtAy = ay;
+        _filtAz = az;
+        _gravityFilterInit = true;
+      } else {
+        constexpr float kAlpha = 0.25f;
+        _filtAx = kAlpha * ax + (1.0f - kAlpha) * _filtAx;
+        _filtAy = kAlpha * ay + (1.0f - kAlpha) * _filtAy;
+        _filtAz = kAlpha * az + (1.0f - kAlpha) * _filtAz;
+      }
+
+      const float absX = fabsf(_filtAx);
+      const float absY = fabsf(_filtAy);
+      const float absZ = fabsf(_filtAz);
+
+      if ((now - _lastAccelLogMs) >= 1500) {
+        _lastAccelLogMs = now;
+        LOG_INF("IMU", "accel filt=(%.2f,%.2f,%.2f) raw=(%.2f,%.2f,%.2f) orient=%u", _filtAx, _filtAy, _filtAz, ax, ay,
+                az, orientation);
+      }
+
+      // Calibrated on BOOX Picco QMI8658:
+      //   Flat face-up:       az ~= -1.0g (locked)
+      //   Portrait (USB dn):  ax ~= -1.0g
+      //   Inverted (USB up):  ax ~= +1.0g
+      //   Landscape CW:       ay ~= -1.0g (Portrait left edge at top)
+      //   Landscape CCW:      ay ~= +1.0g (Portrait right edge at top)
+      uint8_t detected = 0xFF;
+      constexpr float kFlatZMax = 0.84f;
+      constexpr float kAxisMin = 0.50f;
+      constexpr float kAxisRatio = 1.85f;
+      if (absZ < kFlatZMax) {
+        if (absX >= kAxisMin && absX >= absY * kAxisRatio) {
+          detected = (_filtAx < 0.0f) ? CrossPointOrientation::PORTRAIT : CrossPointOrientation::INVERTED;
+        } else if (absY >= kAxisMin && absY >= absX * kAxisRatio) {
+          detected = (_filtAy < 0.0f) ? CrossPointOrientation::LANDSCAPE_CW : CrossPointOrientation::LANDSCAPE_CCW;
+        }
+      }
+
+      if (detected != 0xFF && detected != orientation) {
+        if (detected != _candidateOrientation) {
+          _candidateOrientation = detected;
+          _candidateSinceMs = now;
+        } else if ((now - _candidateSinceMs) >= AUTO_ROTATE_HOLD_MS) {
+          _autoRotateOrientation = detected;
+          _autoRotatePending = true;
+          _candidateOrientation = 0xFF;
+          _hadActivity = true;
+          LOG_INF("IMU", "Auto-rotate -> %u (filt=%.2f,%.2f,%.2f)", detected, _filtAx, _filtAy, _filtAz);
+        }
+      } else {
+        _candidateOrientation = 0xFF;
+        _candidateSinceMs = 0;
+      }
     }
   }
 

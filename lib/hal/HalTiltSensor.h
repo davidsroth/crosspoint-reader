@@ -37,14 +37,18 @@ class HalTiltSensor {
   unsigned long _candidateSinceMs = 0;
   unsigned long _lastAutoRotatePollMs = 0;
   unsigned long _lastAccelLogMs = 0;
+  bool _gravityFilterInit = false;
+  float _filtAx = 0.0f;
+  float _filtAy = 0.0f;
+  float _filtAz = -1.0f;
 
   // Tuning constants
   static constexpr float RATE_THRESHOLD_DPS = 270.0f;            // Deg/sec speed to trigger flick
   static constexpr float NEUTRAL_RATE_DPS = 50.0f;               // Must stop moving below this rate before next trigger
   static constexpr unsigned long COOLDOWN_MS = 600;              // Minimum ms between triggers
   static constexpr unsigned long POLL_INTERVAL_MS = 50;          // 20 Hz gyro polling
-  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 200;      // 5 Hz accel polling for orientation
-  static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 500;      // Must hold new orientation steadily
+  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 100;      // 10 Hz filtered gravity polling
+  static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 750;      // Must hold new steady orientation before rotating
   static constexpr unsigned long WAKE_STABILIZE_MS = 300;        // Ignore readings after wake
 
   mutable unsigned long _lastPollMs = 0;
