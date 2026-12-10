@@ -1077,7 +1077,7 @@ bool LibraryListActivity::paintBookCard(fui::DrawTarget& target, fui::Rect rect,
   target.fill(rect, white);
   target.stroke(rect, black, 2);
 
-  // If this book already has a cached cover thumbnail BMP on SD, render it cleanly inside the frame.
+  // If this book has a pre-rendered grid cover or cached cover thumbnail BMP on SD, render it cleanly inside the frame.
   bool drewCover = false;
   if (slot < static_cast<int>(winCoverPaths.size()) && !winCoverPaths[slot].empty()) {
     HalFile file;
@@ -1090,12 +1090,16 @@ bool LibraryListActivity::paintBookCard(fui::DrawTarget& target, fui::Rect rect,
     }
   }
 
-  // Subtle book spine crease on the left edge.
+  if (drewCover) {
+    // Re-stroke frame cleanly over cover edges.
+    target.stroke(rect, black, 2);
+    return true;
+  }
+
+  // Subtle book spine crease on the left edge for typographic fallback cards.
   constexpr int16_t kSpineX = 9;
   target.line(fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.y + 2)},
               fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.bottom() - 2)}, 1, black);
-
-  if (drewCover) return true;
 
   // Editorial typographic bookplate card: bold wrapped title on top, short ink rule, author at bottom.
   const int16_t innerX = static_cast<int16_t>(rect.x + kSpineX + 7);
@@ -1164,18 +1168,41 @@ void LibraryListActivity::buildBookGrid(UiScreen& screen) {
   const int16_t cardW = std::max<int16_t>(60, static_cast<int16_t>(cellW - 4));
   const int16_t cardH = std::max<int16_t>(80, static_cast<int16_t>(cellH - 4));
 
+  std::string bookPath;
+  bookPath.reserve(160);
   for (int i = 0; i < pageItems; ++i) {
     const int entry = gridPageStart + i;
     winTitles[i].clear();
     winAuthors[i].clear();
     winCoverPaths[i].clear();
     rowTextFor(entry, winTitles[i], winAuthors[i]);
+
+    bookPath.clear();
+    const RecentBook* rb = nullptr;
     if (entry < pinnedCount()) {
-      if (const RecentBook* rb = storeBook(entry); rb && !rb->coverBmpPath.empty()) {
-        const std::string thumb = UITheme::getCoverThumbPath(rb->coverBmpPath, cardH);
-        if (!thumb.empty() && Storage.exists(thumb.c_str())) {
-          winCoverPaths[i] = thumb;
-        }
+      rb = storeBook(entry);
+      if (rb) bookPath = rb->path;
+    } else if (index.isOpen()) {
+      const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
+      library::ClixRecord record{};
+      if (ordinal != 0xFFFF && index.readRecord(ordinal, record)) {
+        index.readPath(record, bookPath);
+      }
+    }
+
+    if (!bookPath.empty()) {
+      const uint64_t h = library::clixPathHash(bookPath.data(), bookPath.size());
+      char coverBuf[64];
+      std::snprintf(coverBuf, sizeof(coverBuf), "/.crosspoint/grid-covers/%016llx.bmp",
+                    static_cast<unsigned long long>(h));
+      if (Storage.exists(coverBuf)) {
+        winCoverPaths[i] = coverBuf;
+      }
+    }
+    if (winCoverPaths[i].empty() && rb && !rb->coverBmpPath.empty()) {
+      const std::string thumb = UITheme::getCoverThumbPath(rb->coverBmpPath, cardH);
+      if (!thumb.empty() && Storage.exists(thumb.c_str())) {
+        winCoverPaths[i] = thumb;
       }
     }
   }
