@@ -29,15 +29,27 @@ class HalTiltSensor {
   unsigned long _lastTiltMs = 0;   // Debounce / cooldown
   unsigned long _wakeMs = 0;       // Timestamp of last wake() for stabilization
 
+  // Auto-rotate state machine (accelerometer-driven, hysteresis-debounced)
+  bool _autoRotateEnabled = false;
+  bool _autoRotatePending = false;
+  uint8_t _autoRotateOrientation = CrossPointOrientation::PORTRAIT;
+  uint8_t _candidateOrientation = 0xFF;
+  unsigned long _candidateSinceMs = 0;
+  unsigned long _lastAutoRotatePollMs = 0;
+  unsigned long _lastAccelLogMs = 0;
+
   // Tuning constants
-  static constexpr float RATE_THRESHOLD_DPS = 270.0f;      // Deg/sec speed to trigger flick
-  static constexpr float NEUTRAL_RATE_DPS = 50.0f;         // Must stop moving below this rate before next trigger
-  static constexpr unsigned long COOLDOWN_MS = 600;        // Minimum ms between triggers
-  static constexpr unsigned long POLL_INTERVAL_MS = 50;    // 20 Hz polling
-  static constexpr unsigned long WAKE_STABILIZE_MS = 300;  // Ignore readings after wake
+  static constexpr float RATE_THRESHOLD_DPS = 270.0f;            // Deg/sec speed to trigger flick
+  static constexpr float NEUTRAL_RATE_DPS = 50.0f;               // Must stop moving below this rate before next trigger
+  static constexpr unsigned long COOLDOWN_MS = 600;              // Minimum ms between triggers
+  static constexpr unsigned long POLL_INTERVAL_MS = 50;          // 20 Hz gyro polling
+  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 200;      // 5 Hz accel polling for orientation
+  static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 500;      // Must hold new orientation steadily
+  static constexpr unsigned long WAKE_STABILIZE_MS = 300;        // Ignore readings after wake
 
   mutable unsigned long _lastPollMs = 0;
 
+  bool readSample(Imu::Sample& sample) const;
   bool readGyro(float& gx, float& gy, float& gz) const;
 
  public:
@@ -52,6 +64,13 @@ class HalTiltSensor {
 
   // True if an IMU is present on this device
   bool isAvailable() const { return _available; }
+
+  // Enable/disable accelerometer-driven reader auto-rotate.
+  void setAutoRotateEnabled(const bool enabled) { _autoRotateEnabled = enabled; }
+  bool isAutoRotateEnabled() const { return _autoRotateEnabled; }
+
+  // Returns true once when a new stable orientation is detected.
+  bool consumeAutoRotateOrientation(uint8_t& outOrientation);
 
   // Poll the accelerometer and update tilt gesture state.
   void update(const uint8_t mode, const uint8_t orientation, const bool inReader);

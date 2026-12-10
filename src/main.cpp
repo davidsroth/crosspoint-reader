@@ -550,42 +550,11 @@ static void syncBookOnSleep(const bool allowNetwork) {
 }
 
 #if FREEINK_DEVICE_PICCO
-// Charge strip along the bottom of the retained sleep screen.
-static void drawSleepChargeStrip(const bool charging, const uint16_t percent) {
-  RenderLock lock;
-  const int h = renderer.getLineHeight(SMALL_FONT_ID) + 12;
-  const int y = renderer.getScreenHeight() - h;
-  renderer.fillRect(0, y, renderer.getScreenWidth(), h, false);
-  char text[48];
-  snprintf(text, sizeof(text), "%s  %u%%", charging ? tr(STR_CHARGING) : tr(STR_CHARGED), percent);
-  renderer.drawCenteredText(SMALL_FONT_ID, y + 6, text);
-  if (!renderer.displayRetainedGrayscaleOverlay(0, y, renderer.getScreenWidth(), h)) {
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-  }
-}
-
-// Shows the charge strip while the power HAL holds sleep on USB power, and
-// removes it again if USB goes away. Returns true when the power button ended
-// the hold.
+// Holds sleep on USB power without drawing any charging strip over the lock screen.
+// Returns true when a long press of the power button ends the hold.
 static bool holdSleepWhileUsbPowered() {
   if (!gpio.isUsbConnected()) return false;
-  // Keep the sleep frame so unplugging can remove the strip. 48 KB of PSRAM,
-  // freed when the hold ends.
-  const size_t frameSize = renderer.getBufferSize();
-  auto* const sleepFrame = static_cast<uint8_t*>(heap_caps_malloc(frameSize, MALLOC_CAP_SPIRAM));
-  if (sleepFrame) memcpy(sleepFrame, renderer.getFrameBuffer(), frameSize);
-  const bool buttonPressed = powerManager.holdWhileUsbPowered(gpio, drawSleepChargeStrip);
-  if (!buttonPressed) {
-    RenderLock lock;
-    if (sleepFrame) memcpy(renderer.getFrameBuffer(), sleepFrame, frameSize);
-    const int h = renderer.getLineHeight(SMALL_FONT_ID) + 12;
-    const int y = renderer.getScreenHeight() - h;
-    if (!renderer.displayRetainedGrayscaleOverlay(0, y, renderer.getScreenWidth(), h, true) && sleepFrame) {
-      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-    }
-  }
-  heap_caps_free(sleepFrame);
-  return buttonPressed;
+  return powerManager.holdWhileUsbPowered(gpio, nullptr);
 }
 #endif
 
@@ -744,14 +713,19 @@ void setup() {
   // The Metalio boots after the button is released, so it skips the check.
   const bool wakeHoldVerified = wakeupReason != HalGPIO::WakeupReason::PowerButton || BoardConfig::isMetalioEInk4() ||
                                 gpio.verifyPowerButtonWakeup();
-  // EEGO A4: a power-button wake needs the button held until 400 ms after boot
-  // unless a click is set to wake. Sampled here, at the deadline; the decision
-  // waits for SETTINGS like the one above. A released button ends the wait.
+  // EEGO A4 & Picco: require a deliberate hold on the lock screen to wake
+  // (preventing pocket bumps while keeping single-click-to-lock when awake).
   constexpr unsigned long EEGO_WAKE_HOLD_MS = 400;
+  constexpr unsigned long PICCO_WAKE_HOLD_MS = 100;
   bool eegoWakeHeld = true;
   if (BoardConfig::isEegoA4() && wakeupReason == HalGPIO::WakeupReason::PowerButton) {
     while (millis() < EEGO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
     eegoWakeHeld = gpio.isPowerButtonPhysicallyPressed();
+  }
+  bool piccoWakeHeld = true;
+  if (BoardConfig::isPicco() && wakeupReason == HalGPIO::WakeupReason::PowerButton && !gpio.isUsbConnected()) {
+    while (millis() < PICCO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
+    piccoWakeHeld = gpio.isPowerButtonPhysicallyPressed();
   }
 
   // X4 Pro and X4 Classic both map BTN_UP to GPIO0 — an ESP32-S3 boot strap — so
@@ -763,6 +737,9 @@ void setup() {
                                     !BoardConfig::isPicco() && mappedInputManager.isPressed(recoveryButton);
 
   halTiltSensor.begin();
+#if FREEINK_DEVICE_PICCO
+  halTiltSensor.setAutoRotateEnabled(true);
+#endif
   halClock.begin();
 
 #if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
@@ -833,6 +810,11 @@ void setup() {
       // With Short Power Button Press = Sleep, a single click wakes on any
       // device; otherwise the button must still be held (ghost-wake debounce).
       // Picco: plugging in USB pulses the wake line; power on, as stock does.
+      if (BoardConfig::isPicco() && !piccoWakeHeld) {
+        LOG_DBG("MAIN", "Picco power-button wake released before %lu ms, sleeping", PICCO_WAKE_HOLD_MS);
+        Storage.prepareForDeepSleep();
+        powerManager.startDeepSleep(gpio);
+      }
       if (!wakeHoldVerified && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP &&
           !(FREEINK_DEVICE_PICCO && gpio.isUsbConnected())) {
         LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
@@ -1052,6 +1034,10 @@ void loop() {
   // After the exclusive-storage return: it saves settings to the SD card.
   handleSlideSwitch();
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
+  uint8_t autoOrient = 0;
+  if (activityManager.isReaderActivity() && halTiltSensor.consumeAutoRotateOrientation(autoOrient)) {
+    SETTINGS.orientation = autoOrient;
+  }
 
   // Under the render lock, so a step never overlaps the themes' gauge reads.
   static bool gaugeCapacityPending = true;
