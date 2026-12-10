@@ -7,6 +7,7 @@
 #include "activities/Activity.h"
 #include "components/CoverGridHomeUi.h"
 #include "util/ButtonNavigator.h"
+#include "util/HomeWeather.h"
 
 struct Rect;
 
@@ -44,6 +45,11 @@ class HomeActivity final : public Activity {
   std::vector<RecentBook> recentBooks;
   const HomeMenuItem initialMenuItem;
   const bool cleanInitialRefresh;
+  HomeWeatherStore weatherStore;
+  bool weatherRefreshing = false;
+  bool pendingAutoWeatherFetch = false;
+  int lastRenderedMinute = -1;
+  unsigned long lastClockCheckMs = 0;
 
   // Convert HomeMenuItem to menu index (used in onEnter)
   static int menuItemToIndex(HomeMenuItem item, HomeMenuItem slot) {
@@ -90,6 +96,9 @@ class HomeActivity final : public Activity {
   void fillCoverGridFromLibrary();
   void resolveGridCoverPaths();
   void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
+  void drawClockAndWeatherHero(const Rect& content, int topY, int bottomY);
+  void refreshWeatherNow();
+  void onWeatherTapped();
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,

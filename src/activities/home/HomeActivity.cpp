@@ -4,7 +4,9 @@
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalDisplay.h>
+#include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <LibraryBuilder.h>
@@ -12,10 +14,13 @@
 #include <Memory.h>
 #include <Txt.h>
 #include <Utf8.h>
+#include <WiFi.h>
 #include <Xtc.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #include "CrossPointSettings.h"
@@ -24,9 +29,95 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/network/WifiSelectionActivity.h"
+#include "components/HomeClockAssets.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookProgress.h"
+
+namespace {
+Rect homeBottomBarRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  constexpr int kBottomBarHeight = 64;
+  constexpr int kBottomBarMargin = 20;
+  const int barX = content.x + metrics.contentSidePadding;
+  const int barW = content.width - 2 * metrics.contentSidePadding;
+  const int barY = pageHeight - metrics.buttonHintsHeight - kBottomBarMargin - kBottomBarHeight;
+  return Rect{barX, barY, barW, kBottomBarHeight};
+}
+
+int homeCoverTop(const Rect& /*content*/, int /*pageHeight*/, const ThemeMetrics& metrics) {
+  return metrics.homeTopPadding;
+}
+
+Rect homeHeroBounds(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  const int topY = metrics.homeTopPadding + metrics.homeCoverTileHeight;
+  const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
+  const int bottomY = bar.y - 12;
+  return Rect{content.x, topY, content.width, std::max(0, bottomY - topY)};
+}
+
+Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  const Rect hero = homeHeroBounds(content, pageHeight, metrics);
+  constexpr int kHeroHeight = 238;
+  const int startY = hero.y + std::max(0, (hero.height - kHeroHeight) / 2) - 4;
+  const int weatherTop = startY + 174;
+  return Rect{content.x + metrics.contentSidePadding, weatherTop, content.width - 2 * metrics.contentSidePadding, 86};
+}
+
+const HomeClockAssets::MonoGlyph* findMonoGlyph(const HomeClockAssets::MonoGlyph* table, size_t count, char ch) {
+  for (size_t i = 0; i < count; ++i) {
+    if (table[i].ch == ch) return &table[i];
+  }
+  return nullptr;
+}
+
+void drawMonoBitmap(const GfxRenderer& renderer, const uint8_t* bitmap, int x, int y, int width, int height) {
+  if (!bitmap || width <= 0 || height <= 0) return;
+  const int rowBytes = (width + 7) / 8;
+  for (int row = 0; row < height; ++row) {
+    const uint8_t* rowPtr = bitmap + row * rowBytes;
+    for (int col = 0; col < width; ++col) {
+      if (rowPtr[col >> 3] & (0x80 >> (col & 7))) {
+        renderer.drawPixel(x + col, y + row, true);
+      }
+    }
+  }
+}
+
+int measureMonoString(const char* text, const HomeClockAssets::MonoGlyph* table, size_t count, int tracking = 0) {
+  int total = 0;
+  for (size_t i = 0; text[i] != '\0'; ++i) {
+    if (const auto* g = findMonoGlyph(table, count, text[i])) {
+      total += g->advance;
+      if (text[i + 1] != '\0') total += tracking;
+    }
+  }
+  return total;
+}
+
+void drawMonoString(const GfxRenderer& renderer, const char* text, int x, int baselineTopY,
+                    const HomeClockAssets::MonoGlyph* table, size_t count, int tracking = 0, int colonYOffset = 0) {
+  int cursorX = x;
+  for (size_t i = 0; text[i] != '\0'; ++i) {
+    const char ch = text[i];
+    if (const auto* g = findMonoGlyph(table, count, ch)) {
+      const int yAdj = (ch == ':') ? colonYOffset : 0;
+      drawMonoBitmap(renderer, g->bitmap, cursorX + g->xOffset, baselineTopY + g->yOffset + yAdj, g->width, g->height);
+      cursorX += g->advance + tracking;
+    }
+  }
+}
+
+int64_t currentUtcEpoch() {
+  const std::time_t now = std::time(nullptr);
+  if (now > 1600000000) return static_cast<int64_t>(now);
+  struct tm localTm {};
+  if (halClock.isAvailable() && halClock.localTime(localTm)) {
+    return static_cast<int64_t>(std::mktime(&localTm));
+  }
+  return 0;
+}
+}  // namespace
 
 int HomeActivity::getMenuItemCount() const {
   int count = 4;  // File Browser, Library, File transfer, Settings
@@ -299,6 +390,17 @@ void HomeActivity::onEnter() {
   const auto base = static_cast<int>(recentBooks.size());
   selectorIndex = initialMenuItem == HomeMenuItem::NONE ? 0 : base + menuItemToIndex(initialMenuItem, slotItem());
 
+  weatherStore.loadConfig();
+  weatherStore.loadCache();
+  const int64_t nowUtc = currentUtcEpoch();
+#ifdef SIMULATOR
+  pendingAutoWeatherFetch = weatherStore.isStale(nowUtc, 1800);
+#else
+  pendingAutoWeatherFetch = (WiFi.status() == WL_CONNECTED) && weatherStore.isStale(nowUtc, 1800);
+#endif
+  lastRenderedMinute = -1;
+  lastClockCheckMs = millis();
+
   // Trigger first update
   requestUpdate();
 }
@@ -347,6 +449,156 @@ void HomeActivity::freeCoverBuffer() {
   }
   coverBufferSize = 0;
   coverBufferStored = false;
+}
+
+void HomeActivity::refreshWeatherNow() {
+  weatherRefreshing = true;
+  requestUpdate();
+  const bool ok = weatherStore.fetchAndSave();
+  weatherRefreshing = false;
+  if (ok) {
+    requestUpdate();
+  } else {
+    requestUpdate();
+  }
+}
+
+void HomeActivity::onWeatherTapped() {
+  haptic_feedback::touchAction();
+#ifdef SIMULATOR
+  refreshWeatherNow();
+#else
+  if (WiFi.status() == WL_CONNECTED) {
+    refreshWeatherNow();
+    return;
+  }
+  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
+                         [this](const ActivityResult& result) {
+                           if (!result.isCancelled && WiFi.status() == WL_CONNECTED) {
+                             if (halClock.isAvailable()) {
+                               halClock.syncFromNTP();
+                             }
+                             weatherStore.fetchAndSave();
+                             WiFi.disconnect(true);
+                             WiFi.mode(WIFI_OFF);
+                           }
+                           requestUpdate();
+                         });
+#endif
+}
+
+void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bottomY) {
+  constexpr int kHeroHeight = 238;
+  const int startY = topY + std::max(0, (bottomY - topY - kHeroHeight) / 2) - 4;
+  const int centerX = content.x + content.width / 2;
+
+  // --- 1. Digital Clock (12h) ---
+  struct tm nowTm {};
+  bool haveTime = halClock.isAvailable() && halClock.localTime(nowTm);
+  if (!haveTime) {
+    const std::time_t t = std::time(nullptr);
+    if (t > 1600000000) {
+      localtime_r(&t, &nowTm);
+      haveTime = true;
+    }
+  }
+
+  char timeStr[12] = "--:--";
+  const char* ampm = "";
+  char dateStr[48] = "";
+  if (haveTime) {
+    lastRenderedMinute = nowTm.tm_hour * 60 + nowTm.tm_min;
+    const bool use12h = weatherStore.config().clock12h;
+    if (use12h) {
+      int h12 = nowTm.tm_hour % 12;
+      if (h12 == 0) h12 = 12;
+      ampm = (nowTm.tm_hour >= 12) ? "PM" : "AM";
+      std::snprintf(timeStr, sizeof(timeStr), "%d:%02d", h12, nowTm.tm_min);
+    } else {
+      std::snprintf(timeStr, sizeof(timeStr), "%02d:%02d", nowTm.tm_hour, nowTm.tm_min);
+    }
+
+    static const char* kWeekdays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const char* wd = (nowTm.tm_wday >= 0 && nowTm.tm_wday < 7) ? kWeekdays[nowTm.tm_wday] : "";
+    const char* mo = (nowTm.tm_mon >= 0 && nowTm.tm_mon < 12) ? kMonths[nowTm.tm_mon] : "";
+    std::snprintf(dateStr, sizeof(dateStr), "%s, %s %d", wd, mo, nowTm.tm_mday);
+  }
+
+  constexpr size_t kClockGlyphCount = sizeof(HomeClockAssets::kClockGlyphs) / sizeof(HomeClockAssets::kClockGlyphs[0]);
+  const int clockW = measureMonoString(timeStr, HomeClockAssets::kClockGlyphs, kClockGlyphCount, -2);
+  const int ampmW = (ampm[0] != '\0') ? renderer.getTextWidth(UI_12_FONT_ID, ampm) : 0;
+  constexpr int kAmPmGap = 8;
+  const int totalClockW = clockW + (ampmW > 0 ? kAmPmGap + ampmW : 0);
+  const int clockX = centerX - totalClockW / 2;
+  // Digit ink sits at yOffset ~= 31..121 inside the line box (90px tall).
+  const int clockLineTopY = startY - 31;
+  drawMonoString(renderer, timeStr, clockX, clockLineTopY, HomeClockAssets::kClockGlyphs, kClockGlyphCount, -2, -14);
+
+  if (ampmW > 0) {
+    const int ampmLineH = renderer.getLineHeight(UI_12_FONT_ID);
+    const int ampmY = startY + 90 - ampmLineH + 2;
+    renderer.drawText(UI_12_FONT_ID, clockX + clockW + kAmPmGap, ampmY, ampm, true);
+  }
+
+  // --- 2. Date Line ---
+  if (dateStr[0] != '\0') {
+    const int dateW = renderer.getTextWidth(UI_12_FONT_ID, dateStr);
+    renderer.drawText(UI_12_FONT_ID, centerX - dateW / 2, startY + 112, dateStr, true);
+  }
+
+  // --- 3. Subtle Divider ---
+  constexpr int kRuleW = 64;
+  renderer.fillRect(centerX - kRuleW / 2, startY + 162, kRuleW, 1, true);
+
+  // --- 4. Weather Strip ---
+  const int weatherY = startY + 188;
+  if (weatherRefreshing) {
+    const char* msg = "Updating weather...";
+    const int w = renderer.getTextWidth(UI_10_FONT_ID, msg);
+    renderer.drawText(UI_10_FONT_ID, centerX - w / 2, weatherY + 12, msg, true);
+    return;
+  }
+
+  const HomeWeatherDisplay weather = weatherStore.currentForTime(currentUtcEpoch());
+  if (!weather.valid) {
+    char msg[64];
+    std::snprintf(msg, sizeof(msg), "%s  -  Tap for weather", weather.city.c_str());
+    const int w = renderer.getTextWidth(UI_10_FONT_ID, msg);
+    renderer.drawText(UI_10_FONT_ID, centerX - w / 2, weatherY + 12, msg, true);
+    return;
+  }
+
+  char tempStr[12];
+  std::snprintf(tempStr, sizeof(tempStr), "%dd", weather.temp);
+  constexpr size_t kTempGlyphCount = sizeof(HomeClockAssets::kTempGlyphs) / sizeof(HomeClockAssets::kTempGlyphs[0]);
+  const int tempW = measureMonoString(tempStr, HomeClockAssets::kTempGlyphs, kTempGlyphCount, -1);
+
+  const char* cond = HomeWeatherStore::conditionLabel(weather.wmoCode);
+  char subLine[32];
+  std::snprintf(subLine, sizeof(subLine), "H:%d\xC2\xB0  L:%d\xC2\xB0", weather.high, weather.low);
+  const int condW = renderer.getTextWidth(UI_12_FONT_ID, cond, EpdFontFamily::BOLD);
+  const int subW = renderer.getTextWidth(UI_10_FONT_ID, subLine);
+  const int detailsW = std::max(condW, subW);
+
+  constexpr int kIconSize = HomeClockAssets::kWeatherIconSize;
+  constexpr int kIconTempGap = 12;
+  constexpr int kTempDetailsGap = 18;
+  const int clusterW = kIconSize + kIconTempGap + tempW + kTempDetailsGap + detailsW;
+  const int clusterX = centerX - clusterW / 2;
+
+  const uint8_t* iconBmp = HomeWeatherStore::conditionIcon(weather.wmoCode, weather.isDay);
+  drawMonoBitmap(renderer, iconBmp, clusterX, weatherY + 4, kIconSize, kIconSize);
+
+  // Temp glyphs sit around yOffset ~= 10..42 (32px tall); align optically with 40px icon.
+  const int tempX = clusterX + kIconSize + kIconTempGap;
+  drawMonoString(renderer, tempStr, tempX, weatherY - 2, HomeClockAssets::kTempGlyphs, kTempGlyphCount, -1, 0);
+
+  const int detailsX = tempX + tempW + kTempDetailsGap;
+  const int condH = renderer.getLineHeight(UI_12_FONT_ID);
+  renderer.drawText(UI_12_FONT_ID, detailsX, weatherY + 2, cond, true, EpdFontFamily::BOLD);
+  renderer.drawText(UI_10_FONT_ID, detailsX, weatherY + condH + 2, subLine, true);
 }
 
 void HomeActivity::loop() {
@@ -458,18 +710,59 @@ void HomeActivity::loop() {
     return;
   }
 
+  if (!coverGridUi && firstRenderDone) {
+    if (pendingAutoWeatherFetch) {
+      pendingAutoWeatherFetch = false;
+      refreshWeatherNow();
+      return;
+    }
+
+    const unsigned long nowMs = millis();
+    if (nowMs - lastClockCheckMs >= 2000) {
+      lastClockCheckMs = nowMs;
+      struct tm nowTm {};
+      bool haveTime = halClock.isAvailable() && halClock.localTime(nowTm);
+      if (!haveTime) {
+        const std::time_t t = std::time(nullptr);
+        if (t > 1600000000) {
+          localtime_r(&t, &nowTm);
+          haveTime = true;
+        }
+      }
+      if (haveTime) {
+        const int curMin = nowTm.tm_hour * 60 + nowTm.tm_min;
+        if (lastRenderedMinute >= 0 && curMin != lastRenderedMinute) {
+          requestUpdate();
+          return;
+        }
+      }
+    }
+  }
+
   // Match the rendered cover grid, which lays tiles inside getContentArea()
   // (origin content.x + contentSidePadding, span content.width). Using
   // screen-relative getScreenWidth()/contentSidePadding here offset the touch
   // targets from the drawn covers by content.x on bezel-inset panels (EEGO A4).
   const Rect content = UITheme::getInstance().getContentArea(renderer);
+  const int screenHeight = renderer.getScreenHeight();
+
+  // Tap weather strip to refresh live weather.
+  const Rect weatherRect = homeWeatherTapRect(content, screenHeight, metrics);
+  int weatherCol = -1;
+  if (mappedInput.colTouch(weatherCol, weatherRect.x, weatherRect.width, 1, weatherRect.y,
+                           weatherRect.y + weatherRect.height, weatherRect.width) == MappedInputManager::RowTouch::Tap) {
+    onWeatherTapped();
+    return;
+  }
+
   const int coverColumnCount = std::max(1, metrics.homeRecentBooksCount);
   const int recentCount = std::min(static_cast<int>(recentBooks.size()), coverColumnCount);
   const int coverColumnWidth = (content.width - 2 * metrics.contentSidePadding) / coverColumnCount;
+  const int coverY = homeCoverTop(content, screenHeight, metrics);
   int touchedBook = -1;
   const auto coverTouch = mappedInput.colTouch(touchedBook, content.x + metrics.contentSidePadding, coverColumnWidth,
-                                               recentCount, metrics.homeTopPadding,
-                                               metrics.homeTopPadding + metrics.homeCoverTileHeight, coverColumnWidth);
+                                               recentCount, coverY, coverY + metrics.homeCoverTileHeight,
+                                               coverColumnWidth);
   if (coverTouch != MappedInputManager::RowTouch::None) {
     if (coverTouch == MappedInputManager::RowTouch::Down) {
       if (selectorIndex != touchedBook) {
@@ -484,18 +777,16 @@ void HomeActivity::loop() {
     return;
   }
 
-  const int menuTop = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
   const int renderedMenuCount =
       menuCount - (metrics.homeContinueReadingInMenu ? 0 : static_cast<int>(recentBooks.size()));
-  int menuRow = -1;
-  // Row height from the theme, not the metrics table: RoundedRaff draws
-  // font-derived rows and the touch grid must match the visuals exactly.
-  const int menuRowHeight = GUI.getMenuRowHeight(renderer);
-  const auto menuTouch = mappedInput.rowTouch(menuRow, menuTop, menuRowHeight + metrics.menuSpacing, renderedMenuCount,
-                                              0, INT32_MAX, menuRowHeight);
+  const Rect bar = homeBottomBarRect(content, renderer.getScreenHeight(), metrics);
+  const int slotWidth = renderedMenuCount > 0 ? bar.width / renderedMenuCount : 0;
+  int menuCol = -1;
+  const auto menuTouch =
+      mappedInput.colTouch(menuCol, bar.x, slotWidth, renderedMenuCount, bar.y, bar.y + bar.height, slotWidth);
   if (menuTouch != MappedInputManager::RowTouch::None) {
     const int touchedIndex =
-        metrics.homeContinueReadingInMenu ? menuRow : menuRow + static_cast<int>(recentBooks.size());
+        metrics.homeContinueReadingInMenu ? menuCol : menuCol + static_cast<int>(recentBooks.size());
     if (menuTouch == MappedInputManager::RowTouch::Down) {
       if (selectorIndex != touchedIndex) {
         selectorIndex = touchedIndex;
@@ -516,7 +807,6 @@ void HomeActivity::loop() {
 
 void HomeActivity::render(RenderLock&&) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
   // Content columns clear the bezel insets on rounded panels. The header
   // self-insets in drawHeader, so only the cover/menu need it here.
@@ -568,25 +858,35 @@ void HomeActivity::render(RenderLock&&) {
   }
   bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
 
-  // Band spans topPadding..homeTopPadding: the cover tile starts at the fixed
-  // homeTopPadding, so the height must shrink by topPadding or the band (and a
-  // centered title, e.g. RoundedRaff's book title) sinks into the tile.
-  // Home is the stack root: no back button in its header.
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding - metrics.topPadding},
-                 metrics.homeContinueReadingInMenu && !recentBooks.empty() ? recentBooks[0].title.c_str() : nullptr,
-                 nullptr, false);
+  // Minimal Home top status strip: battery only on top-right (the hero clock
+  // below replaces the redundant small header clock).
+  {
+    const uint16_t pct = powerManager.getBatteryPercentage();
+    const std::string pctStr = std::to_string(pct) + "%";
+    const int battTotalW = metrics.batteryWidth + 4 + renderer.getTextWidth(SMALL_FONT_ID, pctStr.c_str());
+    GUI.drawBatteryLeft(renderer,
+                        Rect{content.x + content.width - metrics.contentSidePadding - battTotalW, metrics.topPadding,
+                             metrics.batteryWidth, metrics.batteryHeight},
+                        true);
+  }
+
+  const int coverY = homeCoverTop(content, pageHeight, metrics);
 
   // Record the tile rect so storeCoverBuffer (called from the theme) knows
   // which sub-region of the framebuffer to snapshot. ~16 KB in Portrait
   // instead of the 48 KB full framebuffer the previous bind captured.
   coverRectX = content.x;
-  coverRectY = metrics.homeTopPadding;
+  coverRectY = coverY;
   coverRectW = content.width;
   coverRectH = metrics.homeCoverTileHeight;
 
-  GUI.drawRecentBookCover(renderer, Rect{content.x, metrics.homeTopPadding, content.width, metrics.homeCoverTileHeight},
+  GUI.drawRecentBookCover(renderer, Rect{content.x, coverY, content.width, metrics.homeCoverTileHeight},
                           recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
                           std::bind(&HomeActivity::storeCoverBuffer, this), continueReadingProgress);
+
+  // Hero digital clock, date, and weather centered below the book card, above the icon dock.
+  const Rect hero = homeHeroBounds(content, pageHeight, metrics);
+  drawClockAndWeatherHero(content, hero.y, hero.y + hero.height);
 
   // Build menu items dynamically
   std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
@@ -605,11 +905,7 @@ void HomeActivity::render(RenderLock&&) {
   }
 
   GUI.drawButtonMenu(
-      renderer,
-      Rect{content.x, metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset, content.width,
-           pageHeight - (metrics.headerHeight + metrics.homeTopPadding + metrics.verticalSpacing +
-                         metrics.homeMenuTopOffset + metrics.buttonHintsHeight)},
-      static_cast<int>(menuItems.size()),
+      renderer, homeBottomBarRect(content, pageHeight, metrics), static_cast<int>(menuItems.size()),
       metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size(),
       [&menuItems](int index) { return std::string(menuItems[index]); },
       [&menuIcons](int index) { return menuIcons[index]; });
