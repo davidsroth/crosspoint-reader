@@ -160,8 +160,8 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
       //   Flat face-up:       az ~= -1.0g (locked)
       //   Portrait (USB dn):  ax ~= -1.0g
       //   Inverted (USB up):  ax ~= +1.0g
-      //   Landscape CW:       ay ~= -1.0g (Portrait left edge at top)
-      //   Landscape CCW:      ay ~= +1.0g (Portrait right edge at top)
+      //   Landscape CW:       ay ~= +1.0g (Portrait left edge at top)
+      //   Landscape CCW:      ay ~= -1.0g (Portrait right edge at top)
       uint8_t detected = 0xFF;
       constexpr float kFlatZMax = 0.84f;
       constexpr float kAxisMin = 0.50f;
@@ -170,7 +170,7 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
         if (absX >= kAxisMin && absX >= absY * kAxisRatio) {
           detected = (_filtAx < 0.0f) ? CrossPointOrientation::PORTRAIT : CrossPointOrientation::INVERTED;
         } else if (absY >= kAxisMin && absY >= absX * kAxisRatio) {
-          detected = (_filtAy < 0.0f) ? CrossPointOrientation::LANDSCAPE_CW : CrossPointOrientation::LANDSCAPE_CCW;
+          detected = (_filtAy > 0.0f) ? CrossPointOrientation::LANDSCAPE_CW : CrossPointOrientation::LANDSCAPE_CCW;
         }
       }
 
