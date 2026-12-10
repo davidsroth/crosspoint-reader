@@ -43,7 +43,7 @@ class LibraryListActivity final : public UiTabListActivity {
   void activateIndex(int index) override;
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
-  bool canSwipeDelete(int index) const override { return !groupsCollapsed && index >= 0 && index < listCount(); }
+  bool canSwipeDelete(int /*index*/) const override { return false; }
   void swipeDelete(int index) override;
 #endif
   int tabCount() const override;
@@ -67,6 +67,12 @@ class LibraryListActivity final : public UiTabListActivity {
   static constexpr freeink::ui::ActionId ACTION_SEARCH = ACTION_TAB_USER;
   static constexpr freeink::ui::ActionId ACTION_REBUILD = ACTION_SEARCH + 1;
   static constexpr freeink::ui::ActionId ACTION_BACK = ACTION_REBUILD + 1;
+  static constexpr freeink::ui::ActionId ACTION_PREV_PAGE = ACTION_BACK + 1;
+  static constexpr freeink::ui::ActionId ACTION_NEXT_PAGE = ACTION_PREV_PAGE + 1;
+
+  static constexpr int GRID_COLS = 3;
+  static constexpr int GRID_ROWS = 3;
+  static constexpr int GRID_PAGE_SIZE = GRID_COLS * GRID_ROWS;
 
   // Walk the card and write a fresh index. Blocking, with a popup: at ~70 books
   // it is well under a second, and it only runs when the index is missing or the
@@ -102,6 +108,15 @@ class LibraryListActivity final : public UiTabListActivity {
   static void searchActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
   static void rebuildActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
   static void backActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  static void prevPageActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  static void nextPageActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+
+  void turnGridPage(int delta);
+  int currentGridPage();
+  int totalGridPages() const;
+  void buildBookGrid(UiScreen& screen);
+  bool paintBookCard(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, uint16_t index,
+                     freeink::ui::TextStyle titleStyle, freeink::ui::TextStyle authorStyle);
 
   // Data
   void applyFilter();
@@ -173,14 +188,14 @@ class LibraryListActivity final : public UiTabListActivity {
   bool groupsCollapsed = false;
   freeink::ui::ListNav expandedNav;
 
-  // Visible-window row storage, reused across renders (buildRows). Bounded by
-  // the densest page, never by the library. Headings get their own storage:
-  // the surname-first inversion must not overwrite the author slot, whose raw
-  // value the next row's group comparison reads.
+  // Visible-window storage for the 3x3 paged book grid (at most GRID_PAGE_SIZE entries).
   std::vector<freeink::ui::ListItem> winItems;
   std::vector<std::string> winTitles;
   std::vector<std::string> winAuthors;
   std::vector<std::string> winHeaders;
+  std::vector<std::string> winCoverPaths;
+  int gridPageStart = 0;
+  std::string pagerLabel;
 
   // Pinned overlay state: per store entry its RecentAsc row (0xFFFF when the
   // book is not in the index), and the current-direction rows to skip, sorted

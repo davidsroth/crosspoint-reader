@@ -1,5 +1,6 @@
 #include "LibraryListActivity.h"
 
+#include <Bitmap.h>
 #include <BoardConfig.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -91,6 +92,8 @@ void LibraryListActivity::onEnter() {
   app.on(ACTION_SEARCH, &LibraryListActivity::searchActionTrampoline, this);
   app.on(ACTION_REBUILD, &LibraryListActivity::rebuildActionTrampoline, this);
   app.on(ACTION_BACK, &LibraryListActivity::backActionTrampoline, this);
+  app.on(ACTION_PREV_PAGE, &LibraryListActivity::prevPageActionTrampoline, this);
+  app.on(ACTION_NEXT_PAGE, &LibraryListActivity::nextPageActionTrampoline, this);
 
   // Recent is backed by the resident store. Prune before opening the index so
   // its persistence write never overlaps the long-lived index reader.
@@ -718,6 +721,44 @@ void LibraryListActivity::rebuildActionTrampoline(const fui::ActionEvent&, void*
   static_cast<LibraryListActivity*>(user)->promptRebuildIndex();
 }
 
+void LibraryListActivity::prevPageActionTrampoline(const fui::ActionEvent&, void* user) {
+  auto* self = static_cast<LibraryListActivity*>(user);
+  self->app.clearTapFlash();
+  self->turnGridPage(-1);
+}
+
+void LibraryListActivity::nextPageActionTrampoline(const fui::ActionEvent&, void* user) {
+  auto* self = static_cast<LibraryListActivity*>(user);
+  self->app.clearTapFlash();
+  self->turnGridPage(1);
+}
+
+int LibraryListActivity::totalGridPages() const {
+  const int count = listCount();
+  return count <= 0 ? 1 : (count + GRID_PAGE_SIZE - 1) / GRID_PAGE_SIZE;
+}
+
+int LibraryListActivity::currentGridPage() {
+  const int count = listCount();
+  if (count <= 0) return 0;
+  const int top = std::max(0, std::min(activeNav().top, count - 1));
+  return top / GRID_PAGE_SIZE;
+}
+
+void LibraryListActivity::turnGridPage(const int delta) {
+  const int count = listCount();
+  if (count <= GRID_PAGE_SIZE || delta == 0) return;
+  const int pages = totalGridPages();
+  const int cur = currentGridPage();
+  const int next = std::max(0, std::min(pages - 1, cur + delta));
+  if (next == cur) return;
+  auto& nav = activeNav();
+  nav.top = next * GRID_PAGE_SIZE;
+  nav.selected = nav.top + 1;
+  nav.followOnBuild = false;
+  requestUpdate();
+}
+
 // Title and author for one entry, read straight from the index. Only ever
 // called for rows about to be drawn, so at most a screenful of strings exists
 // at once.
@@ -759,6 +800,27 @@ bool LibraryListActivity::handleCustomInput() {
   if (lockNextBackRelease && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     lockNextBackRelease = false;
     return true;
+  }
+
+  // Paged grid navigation via physical side buttons and touch swipes.
+  if (!groupsCollapsed && listCount() > GRID_PAGE_SIZE) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::PageForward)) {
+      turnGridPage(1);
+      return true;
+    }
+    if (mappedInput.wasPressed(MappedInputManager::Button::PageBack)) {
+      turnGridPage(-1);
+      return true;
+    }
+    const auto swipe = mappedInput.wasSwipe();
+    if (swipe == MappedInputManager::SwipeDir::Left || swipe == MappedInputManager::SwipeDir::Up) {
+      turnGridPage(1);
+      return true;
+    }
+    if (swipe == MappedInputManager::SwipeDir::Right || swipe == MappedInputManager::SwipeDir::Down) {
+      turnGridPage(-1);
+      return true;
+    }
   }
 
   return false;
@@ -1000,18 +1062,204 @@ void LibraryListActivity::buildHeader(UiScreen& screen) {
   fui::header(screen.frame(), band, header);
 }
 
+bool LibraryListActivity::paintBookCard(fui::DrawTarget& target, fui::Rect rect, const uint16_t index,
+                                        fui::TextStyle titleStyle, fui::TextStyle authorStyle) {
+  const int slot = static_cast<int>(index) - gridPageStart;
+  if (slot < 0 || slot >= static_cast<int>(winTitles.size())) return false;
+
+  const auto black = fui::Paint::solid(fui::Color::Black);
+  const auto white = fui::Paint::solid(fui::Color::White);
+
+  // Tactile physical-book drop shadow (2 px right & bottom) + crisp black border.
+  constexpr int16_t kShadow = 2;
+  target.fill(fui::Rect{rect.right(), static_cast<int16_t>(rect.y + kShadow), kShadow, rect.height}, black);
+  target.fill(fui::Rect{static_cast<int16_t>(rect.x + kShadow), rect.bottom(), rect.width, kShadow}, black);
+  target.fill(rect, white);
+  target.stroke(rect, black, 2);
+
+  // If this book already has a cached cover thumbnail BMP on SD, render it cleanly inside the frame.
+  bool drewCover = false;
+  if (slot < static_cast<int>(winCoverPaths.size()) && !winCoverPaths[slot].empty()) {
+    HalFile file;
+    if (Storage.openFileForRead("LIB", winCoverPaths[slot], file)) {
+      Bitmap bmp(file);
+      if (bmp.parseHeaders() == BmpReaderError::Ok) {
+        drewCover = renderer.drawBitmap(bmp, rect.x + 2, rect.y + 2, rect.width - 4, rect.height - 4);
+      }
+      file.close();
+    }
+  }
+
+  // Subtle book spine crease on the left edge.
+  constexpr int16_t kSpineX = 9;
+  target.line(fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.y + 2)},
+              fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.bottom() - 2)}, 1, black);
+
+  if (drewCover) return true;
+
+  // Editorial typographic bookplate card: bold wrapped title on top, short ink rule, author at bottom.
+  const int16_t innerX = static_cast<int16_t>(rect.x + kSpineX + 7);
+  const int16_t innerW = static_cast<int16_t>(rect.width - kSpineX - 13);
+  const int16_t padTop = 10;
+  const int16_t padBottom = 9;
+
+  titleStyle = fui::textStyleWithForeground(titleStyle, black);
+  titleStyle.bold = true;
+  titleStyle.align = fui::TextAlign::Left;
+  titleStyle.maxLines = 4;
+
+  authorStyle = fui::textStyleWithForeground(authorStyle, black);
+  authorStyle.bold = false;
+  authorStyle.align = fui::TextAlign::Left;
+  authorStyle.maxLines = 2;
+
+  const int16_t authorLineH = target.lineHeight(authorStyle.font);
+  const int16_t authorBoxH = static_cast<int16_t>(authorLineH * 2);
+  const int16_t authorY = static_cast<int16_t>(rect.bottom() - padBottom - authorBoxH);
+  const int16_t ruleY = static_cast<int16_t>(authorY - 7);
+  const int16_t titleY = static_cast<int16_t>(rect.y + padTop);
+  const int16_t titleH = std::max<int16_t>(16, static_cast<int16_t>(ruleY - titleY - 6));
+
+  if (!winTitles[slot].empty()) {
+    target.text(fui::Rect{innerX, titleY, innerW, titleH}, winTitles[slot].c_str(), titleStyle);
+  }
+
+  target.fill(fui::Rect{innerX, ruleY, std::min<int16_t>(28, innerW), 2}, black);
+
+  if (slot < static_cast<int>(winAuthors.size()) && !winAuthors[slot].empty()) {
+    target.text(fui::Rect{innerX, authorY, innerW, authorBoxH}, winAuthors[slot].c_str(), authorStyle);
+  }
+  return true;
+}
+
+void LibraryListActivity::buildBookGrid(UiScreen& screen) {
+  auto& nav = activeNav();
+  const int count = listCount();
+  if (count <= 0) return;
+
+  const int page = currentGridPage();
+  const int pages = totalGridPages();
+  gridPageStart = page * GRID_PAGE_SIZE;
+  nav.top = gridPageStart;
+  nav.visibleRows = GRID_PAGE_SIZE;
+
+  const int pageItems = std::min(GRID_PAGE_SIZE, count - gridPageStart);
+  winTitles.resize(static_cast<size_t>(pageItems));
+  winAuthors.resize(static_cast<size_t>(pageItems));
+  winCoverPaths.resize(static_cast<size_t>(pageItems));
+
+  // Reserve a clean bottom pager bar (< Prev | 1 / N | Next >) above button hints.
+  constexpr int16_t kPagerH = 48;
+  fui::Rect pagerRect = screen.takeBottom(kPagerH, 6);
+
+  // Side padding + top breathing room for the 3x3 book grid.
+  constexpr int16_t kGridSidePad = 14;
+  constexpr int16_t kColGap = 12;
+  constexpr int16_t kRowGap = 14;
+  fui::Rect body = screen.body();
+  fui::Rect gridRect{static_cast<int16_t>(body.x + kGridSidePad), static_cast<int16_t>(body.y + 8),
+                     static_cast<int16_t>(body.width - 2 * kGridSidePad), static_cast<int16_t>(body.height - 12)};
+  const int16_t cellW = static_cast<int16_t>((gridRect.width - (GRID_COLS - 1) * kColGap) / GRID_COLS);
+  const int16_t cellH = static_cast<int16_t>((gridRect.height - (GRID_ROWS - 1) * kRowGap) / GRID_ROWS);
+  const int16_t cardW = std::max<int16_t>(60, static_cast<int16_t>(cellW - 4));
+  const int16_t cardH = std::max<int16_t>(80, static_cast<int16_t>(cellH - 4));
+
+  for (int i = 0; i < pageItems; ++i) {
+    const int entry = gridPageStart + i;
+    winTitles[i].clear();
+    winAuthors[i].clear();
+    winCoverPaths[i].clear();
+    rowTextFor(entry, winTitles[i], winAuthors[i]);
+    if (entry < pinnedCount()) {
+      if (const RecentBook* rb = storeBook(entry); rb && !rb->coverBmpPath.empty()) {
+        const std::string thumb = UITheme::getCoverThumbPath(rb->coverBmpPath, cardH);
+        if (!thumb.empty() && Storage.exists(thumb.c_str())) {
+          winCoverPaths[i] = thumb;
+        }
+      }
+    }
+  }
+
+  struct GridPaintCtx {
+    LibraryListActivity* self;
+    fui::TextStyle titleStyle;
+    fui::TextStyle authorStyle;
+  } paintCtx{this, screen.theme().bodyText, screen.theme().smallText};
+
+  fui::CoverGridProps grid;
+  grid.count = static_cast<uint16_t>(count);
+  grid.topIndex = static_cast<uint16_t>(gridPageStart);
+  grid.selectedIndex = -1;
+  grid.columns = GRID_COLS;
+  grid.columnLayout = fui::CoverGridColumnLayout::SpaceBetween;
+  grid.gap = kColGap;
+  grid.rowGap = kRowGap;
+  grid.coverSize = {cardW, cardH};
+  grid.rowHeight = cellH;
+  grid.labelHeight = 0;
+  grid.labelGap = 0;
+  grid.scrollIndicator = false;
+  grid.action = ACTION_ROW;
+  grid.inputMask = fui::InputTouch | fui::InputLongPress;
+  grid.itemProvider = [](uint16_t idx, void*) { return fui::coverGridItem(nullptr, static_cast<int16_t>(idx)); };
+  grid.coverPainterUserData = &paintCtx;
+  grid.coverPainter = [](fui::DrawTarget& target, fui::Rect cover, const fui::CoverGridItem&, uint16_t idx,
+                         void* user) {
+    const auto* ctx = static_cast<const GridPaintCtx*>(user);
+    return ctx->self->paintBookCard(target, cover, idx, ctx->titleStyle, ctx->authorStyle);
+  };
+  fui::coverGrid(screen.frame(), gridRect, grid);
+
+  // Draw bottom pagination strip: [< Prev]    1 / 24 (210)    [Next >]
+  const auto black = fui::Paint::solid(fui::Color::Black);
+  const auto light = fui::Paint::dither(fui::Color::LightGray);
+  const bool hasPrev = page > 0;
+  const bool hasNext = page + 1 < pages;
+
+  constexpr int16_t kBtnW = 112;
+  constexpr int16_t kBtnH = 38;
+  const int16_t btnY = static_cast<int16_t>(pagerRect.y + (pagerRect.height - kBtnH) / 2);
+  const fui::Rect prevRect{static_cast<int16_t>(pagerRect.x + kGridSidePad), btnY, kBtnW, kBtnH};
+  const fui::Rect nextRect{static_cast<int16_t>(pagerRect.right() - kGridSidePad - kBtnW), btnY, kBtnW, kBtnH};
+
+  auto drawPagerBtn = [&](fui::Rect r, const char* label, bool enabled, fui::ActionId action) {
+    if (enabled) {
+      screen.frame().hit(r, action, 0, fui::InputTouch, fui::StateNormal);
+    }
+    fui::TextStyle btnText = fui::textStyleWithForeground(screen.theme().bodyText, enabled ? black : light);
+    btnText.bold = true;
+    btnText.align = fui::TextAlign::Center;
+    btnText.maxLines = 1;
+    screen.target().stroke(r, enabled ? black : light, 1, 6);
+    const int16_t lh = screen.target().lineHeight(btnText.font);
+    screen.target().text(fui::Rect{r.x, static_cast<int16_t>(r.y + (r.height - lh) / 2), r.width, lh}, label, btnText);
+  };
+
+  drawPagerBtn(prevRect, "< Prev", hasPrev, ACTION_PREV_PAGE);
+  drawPagerBtn(nextRect, "Next >", hasNext, ACTION_NEXT_PAGE);
+
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%d / %d  (%d)", page + 1, pages, count);
+  pagerLabel = buf;
+  fui::TextStyle centerText = fui::textStyleWithForeground(screen.theme().smallText, black);
+  centerText.bold = false;
+  centerText.align = fui::TextAlign::Center;
+  centerText.maxLines = 1;
+  const int16_t clh = screen.target().lineHeight(centerText.font);
+  const int16_t midX = static_cast<int16_t>(prevRect.right() + 6);
+  const int16_t midW = std::max<int16_t>(40, static_cast<int16_t>(nextRect.x - 6 - midX));
+  screen.target().text(fui::Rect{midX, static_cast<int16_t>(pagerRect.y + (pagerRect.height - clh) / 2), midW, clh},
+                       pagerLabel.c_str(), centerText);
+}
+
 void LibraryListActivity::buildScreen(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  // The position readout owns the line above the hints; rows must not overlap
-  // it.
-  constexpr int READOUT_GAP = 4;  // the list's fold sits just above the readout's line box
-  const int16_t readoutReserved = static_cast<int16_t>(renderer.getLineHeight(SMALL_FONT_ID) + READOUT_GAP);
   const Rect area = UITheme::getContentArea(renderer);
   const auto bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - area.y - area.height);
   buildHeader(screen);
   screen.setContentMarginFromScreen(
       fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                  static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight + readoutReserved), 0});
+                  static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight), 0});
 
   if (!degraded) buildTabBar(screen);
   if (bookRowCount() == 0) {
@@ -1026,7 +1274,11 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
     screen.centeredText(message);
     return;
   }
-  buildRows(screen);
+  if (groupsCollapsed) {
+    buildRows(screen);
+  } else {
+    buildBookGrid(screen);
+  }
 }
 
 // "12/69 books" at the bottom right: which book is selected, out of how many.
@@ -1087,8 +1339,10 @@ void LibraryListActivity::render(RenderLock&& lock) {
 }
 
 void LibraryListActivity::drawFooter() {
-  drawPositionReadout();
-  drawHoldHelp();
+  if (groupsCollapsed) {
+    drawPositionReadout();
+    drawHoldHelp();
+  }
 
   const bool backGoesHome = tabsFocused() && !groupsCollapsed && query.empty();
   const char* backLabel = backGoesHome ? tr(STR_HOME) : tr(STR_BACK);
