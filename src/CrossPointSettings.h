@@ -302,7 +302,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   int8_t getCharacterSpacing() const { return static_cast<int8_t>(characterSpacing - CHARACTER_SPACING_OFFSET); }
   uint8_t textAntiAliasing = 1;
   // Short power button click behaviour
-  uint8_t shortPwrBtn = IGNORE;
+  uint8_t shortPwrBtn = SLEEP;
   // Power double click (see hasPowerDoubleClick()); Ignore disables the
   // single-click delay.
   uint8_t doublePwrBtn = defaultDoublePwrBtn();
@@ -314,7 +314,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t orientation = PORTRAIT;
   // Button layouts (front layout retained for migration only)
   uint8_t frontButtonLayout = BACK_CONFIRM_LEFT_RIGHT;
-  uint8_t sideButtonLayout = PREV_NEXT;
+  uint8_t sideButtonLayout = NEXT_PREV;
   uint8_t frontButtonFollowOrientation = 0;
   uint8_t sideButtonFollowOrientation = 0;
   // Front button remap (logical -> hardware)
@@ -470,7 +470,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     return (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) ? PWR_FRONTLIGHT : IGNORE;
   }
   uint16_t getPowerButtonDuration() const {
-    if (shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP) return 10;
+    if (shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP ||
+        (BoardConfig::isPicco() && shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::IGNORE)) {
+      return 10;
+    }
     // EEGO A4: the hold must last 400 ms longer.
     return PowerButtonInput::LONG_PRESS_MS + (BoardConfig::isEegoA4() ? 400 : 0);
   }

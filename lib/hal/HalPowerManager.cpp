@@ -183,7 +183,7 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
     if (static_cast<int>(charging) != lastCharging || percent != lastPercent) {
       lastCharging = charging;
       lastPercent = percent;
-      onStatus(charging, percent);
+      if (onStatus) onStatus(charging, percent);
     }
     esp_sleep_enable_timer_wakeup(USB_HOLD_POLL_US);
     gpio_wakeup_enable(powerPin, GPIO_INTR_LOW_LEVEL);
@@ -194,7 +194,15 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
     // enable it as an interrupt that storms while the button is held.
     gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    if (digitalRead(powerPin) == LOW) return true;
+    if (digitalRead(powerPin) == LOW) {
+      // Require a brief ~120 ms hold on the lock screen to wake (ignore momentary bumps).
+      constexpr unsigned long USB_WAKE_HOLD_MS = 120;
+      const unsigned long holdStart = millis();
+      while (digitalRead(powerPin) == LOW && (millis() - holdStart) < USB_WAKE_HOLD_MS) {
+        delay(10);
+      }
+      if (digitalRead(powerPin) == LOW) return true;
+    }
   }
   return false;
 }
