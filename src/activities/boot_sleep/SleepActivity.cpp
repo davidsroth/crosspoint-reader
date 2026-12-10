@@ -19,18 +19,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "RecentBooksStore.h"
 #include "activities/reader/ReaderUtils.h"
+#include "components/BookGlyphAssets.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#include "util/BookProgress.h"
 
 namespace {
 // Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
@@ -868,24 +873,343 @@ void SleepActivity::renderCustomSleepScreen() const {
 // Sleep screens paint with kSleepClean: HALF, not
 // the multi-flash GC waveform (0xF7) that FULL_REFRESH selects (#2471's blinking
 // complaint), except on Metalio.
+const uint8_t* selectBookGlyph(const std::string& bookPath, const std::string& title, const std::string& author) {
+  std::string meta = title + " " + author + " " + bookPath;
+  for (char& c : meta) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  auto hasAny = [&](std::initializer_list<const char*> terms) {
+    for (const char* t : terms) {
+      if (meta.find(t) != std::string::npos) return true;
+    }
+    return false;
+  };
+  if (hasAny({"history", "fukuyama", "republic", "empire", "rome", "roman", "greek", "athens", "democracy",
+              "politics", "political", "philosophy", "hegel", "plato", "aristotle", "civilization", "state",
+              "sovereign", "liberal", "last man", "leviathan", "prince"})) {
+    return BookGlyphAssets::kGlyph_Classical;
+  }
+  if (hasAny({"dune", "foundation", "mars", "space", "star", "cosmos", "galaxy", "planet", "solar", "robot",
+              "android", "hyperion", "neuromancer", "ender", "three-body", "orbit"})) {
+    return BookGlyphAssets::kGlyph_Cosmos;
+  }
+  if (hasAny({"odyssey", "moby", "whale", "ocean", "sea", "voyage", "island", "ship", "sail", "captain",
+              "treasure", "mariner", "nautilus"})) {
+    return BookGlyphAssets::kGlyph_Voyage;
+  }
+  if (hasAny({"mountain", "peak", "ring", "hobbit", "tolkien", "dragon", "forest", "walden", "wild", "earthsea",
+              "wizard", "quest", "sword", "tower", "snow", "nordic"})) {
+    return BookGlyphAssets::kGlyph_Mountains;
+  }
+  return BookGlyphAssets::kGlyph_OpenBook;
+}
+
+void drawCenteredGlyph(const GfxRenderer& renderer, const uint8_t* bitmap, int size, int yOffset = 0) {
+  if (!bitmap || size <= 0) return;
+  const int startX = (renderer.getScreenWidth() - size) / 2;
+  const int startY = (renderer.getScreenHeight() - size) / 2 + yOffset;
+  const int rowBytes = (size + 7) / 8;
+  for (int row = 0; row < size; ++row) {
+    const uint8_t* rowPtr = bitmap + row * rowBytes;
+    for (int col = 0; col < size; ++col) {
+      if (rowPtr[col >> 3] & (0x80 >> (col & 7))) {
+        renderer.drawPixel(startX + col, startY + row, true);
+      }
+    }
+  }
+}
+
+void drawStampGlyph(const GfxRenderer& renderer, const BookGlyphAssets::StampGlyph* g, int cursorX, int lineTopY) {
+  if (!g || g->width == 0 || g->height == 0) return;
+  const int gx0 = cursorX + g->xOffset;
+  const int gy0 = lineTopY + g->yOffset;
+  const int rowBytes = (g->width + 7) / 8;
+  for (int row = 0; row < g->height; ++row) {
+    const uint8_t* rowPtr = g->bitmap + row * rowBytes;
+    for (int col = 0; col < g->width; ++col) {
+      if (rowPtr[col >> 3] & (0x80 >> (col & 7))) {
+        renderer.drawPixel(gx0 + col, gy0 + row, true);
+      }
+    }
+  }
+}
+
+int drawLockProgressStamp(const GfxRenderer& renderer, int progress, int borderPx) {
+  if (progress < 0) return 0;
+  char text[12];
+  std::snprintf(text, sizeof(text), "%d%%", progress);
+
+  constexpr size_t kCount = sizeof(BookGlyphAssets::kStampGlyphs) / sizeof(BookGlyphAssets::kStampGlyphs[0]);
+  auto findGlyph = [&](char ch) -> const BookGlyphAssets::StampGlyph* {
+    for (size_t i = 0; i < kCount; ++i) {
+      if (BookGlyphAssets::kStampGlyphs[i].ch == ch) return &BookGlyphAssets::kStampGlyphs[i];
+    }
+    return nullptr;
+  };
+
+  constexpr int kTracking = 1;
+  int totalW = 0;
+  int maxInkBottom = 0;
+  for (size_t i = 0; text[i] != '\0'; ++i) {
+    if (const auto* g = findGlyph(text[i])) {
+      totalW += g->advance;
+      if (text[i + 1] != '\0') totalW += kTracking;
+      maxInkBottom = std::max(maxInkBottom, static_cast<int>(g->yOffset) + static_cast<int>(g->height));
+    }
+  }
+  if (totalW <= 0) return 0;
+
+  constexpr int kRightPad = 24;
+  constexpr int kBottomPad = 22;
+  int cursorX = renderer.getScreenWidth() - borderPx - kRightPad - totalW;
+  const int lineTopY = renderer.getScreenHeight() - borderPx - kBottomPad - maxInkBottom;
+
+  for (size_t i = 0; text[i] != '\0'; ++i) {
+    const auto* g = findGlyph(text[i]);
+    if (!g) continue;
+    drawStampGlyph(renderer, g, cursorX, lineTopY);
+    cursorX += g->advance + kTracking;
+  }
+  return totalW;
+}
+
+int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, int borderPx, int rightReservedW) {
+  constexpr int kSidePad = 24;
+  constexpr int kBottomPad = 22;
+  const int fallbackTopY = renderer.getScreenHeight() - borderPx - kBottomPad;
+  if (author.empty()) return fallbackTopY;
+
+  constexpr size_t kCount = sizeof(BookGlyphAssets::kAuthorGlyphs) / sizeof(BookGlyphAssets::kAuthorGlyphs[0]);
+  auto findGlyph = [&](char ch) -> const BookGlyphAssets::StampGlyph* {
+    for (size_t i = 0; i < kCount; ++i) {
+      if (BookGlyphAssets::kAuthorGlyphs[i].ch == ch) return &BookGlyphAssets::kAuthorGlyphs[i];
+    }
+    return nullptr;
+  };
+
+  std::string upper;
+  upper.reserve(author.size());
+  for (unsigned char c : author) {
+    const char uc = static_cast<char>(std::toupper(c));
+    if (findGlyph(uc) != nullptr) {
+      upper.push_back(uc);
+    }
+  }
+  while (!upper.empty() && upper.front() == ' ') upper.erase(upper.begin());
+  while (!upper.empty() && upper.back() == ' ') upper.pop_back();
+  if (upper.empty()) return fallbackTopY;
+
+  // Stack as: [first + middle names/initials] on line 1, [last name] on line 2.
+  std::string line1;
+  std::string line2 = upper;
+  const size_t lastSpace = upper.rfind(' ');
+  if (lastSpace != std::string::npos) {
+    line1 = upper.substr(0, lastSpace);
+    while (!line1.empty() && line1.back() == ' ') line1.pop_back();
+    line2 = upper.substr(lastSpace + 1);
+  }
+
+  constexpr int kTracking = 2;
+  constexpr int kLineGap = 6;
+  const int maxW = renderer.getScreenWidth() - 2 * (borderPx + kSidePad) - (rightReservedW > 0 ? rightReservedW + 24 : 0);
+  if (maxW <= 40) return fallbackTopY;
+
+  int capInkBottom = 18;
+  int capHeight = 14;
+  int capTop = 4;
+  if (const auto* gA = findGlyph('A')) {
+    capInkBottom = static_cast<int>(gA->yOffset) + static_cast<int>(gA->height);
+    capHeight = static_cast<int>(gA->height);
+    capTop = static_cast<int>(gA->yOffset);
+  }
+
+  const int startX = borderPx + kSidePad;
+  const int line2TopY = renderer.getScreenHeight() - borderPx - kBottomPad - capInkBottom;
+  const int line1TopY = line2TopY - capHeight - kLineGap;
+
+  auto drawLine = [&](const std::string& s, int lineTopY) {
+    int cursorX = startX;
+    for (size_t i = 0; i < s.size(); ++i) {
+      const auto* g = findGlyph(s[i]);
+      if (!g) continue;
+      if ((cursorX - startX) + g->advance > maxW) break;
+      drawStampGlyph(renderer, g, cursorX, lineTopY);
+      cursorX += g->advance + kTracking;
+    }
+  };
+
+  if (!line1.empty()) drawLine(line1, line1TopY);
+  drawLine(line2, line2TopY);
+  return (line1.empty() ? line2TopY : line1TopY) + capTop;
+}
+
+void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, int borderPx, int anchorBottomY) {
+  if (title.empty()) return;
+
+  constexpr size_t kCount = sizeof(BookGlyphAssets::kTitleGlyphs) / sizeof(BookGlyphAssets::kTitleGlyphs[0]);
+  auto findGlyph = [&](char ch) -> const BookGlyphAssets::StampGlyph* {
+    for (size_t i = 0; i < kCount; ++i) {
+      if (BookGlyphAssets::kTitleGlyphs[i].ch == ch) return &BookGlyphAssets::kTitleGlyphs[i];
+    }
+    return nullptr;
+  };
+
+  constexpr int kTracking = 1;
+  auto measure = [&](const std::string& s) -> int {
+    int w = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (const auto* g = findGlyph(s[i])) {
+        w += g->advance;
+        if (i + 1 < s.size()) w += kTracking;
+      }
+    }
+    return w;
+  };
+
+  // Uppercase and filter to supported glyphs, collapsing runs of whitespace.
+  std::string upper;
+  upper.reserve(title.size());
+  bool prevSpace = true;
+  for (unsigned char c : title) {
+    const char uc = static_cast<char>(std::toupper(c));
+    if (uc == ' ' || uc == '\t' || uc == '\n' || uc == '\r') {
+      if (!prevSpace) {
+        upper.push_back(' ');
+        prevSpace = true;
+      }
+    } else if (findGlyph(uc) != nullptr) {
+      upper.push_back(uc);
+      prevSpace = false;
+    }
+  }
+  while (!upper.empty() && upper.back() == ' ') upper.pop_back();
+  if (upper.empty()) return;
+
+  constexpr int kSidePad = 24;
+  constexpr int kGapAboveAuthor = 20;
+  constexpr int kLineGap = 7;
+  constexpr int kMaxLines = 4;
+  const int innerW = renderer.getScreenWidth() - 2 * (borderPx + kSidePad);
+  const int maxW = innerW * 58 / 100;
+  if (maxW <= 60) return;
+
+  // Split into words and wrap into up to 3 left-aligned lines.
+  std::vector<std::string> words;
+  size_t pos = 0;
+  while (pos < upper.size()) {
+    const size_t sp = upper.find(' ', pos);
+    if (sp == std::string::npos) {
+      words.push_back(upper.substr(pos));
+      break;
+    }
+    words.push_back(upper.substr(pos, sp - pos));
+    pos = sp + 1;
+  }
+
+  std::vector<std::string> lines;
+  std::string cur;
+  for (const auto& word : words) {
+    const std::string candidate = cur.empty() ? word : (cur + " " + word);
+    if (!cur.empty() && measure(candidate) > maxW) {
+      lines.push_back(cur);
+      if (static_cast<int>(lines.size()) >= kMaxLines) {
+        cur.clear();
+        break;
+      }
+      cur = word;
+    } else {
+      cur = candidate;
+    }
+  }
+  if (!cur.empty() && static_cast<int>(lines.size()) < kMaxLines) {
+    lines.push_back(cur);
+  }
+  if (lines.empty()) return;
+
+  int capHeight = 16;
+  int capInkBottom = 20;
+  if (const auto* gA = findGlyph('A')) {
+    capHeight = static_cast<int>(gA->height);
+    capInkBottom = static_cast<int>(gA->yOffset) + static_cast<int>(gA->height);
+  }
+
+  const int startX = borderPx + kSidePad;
+  const int lastLineTopY = anchorBottomY - kGapAboveAuthor - capInkBottom;
+  const int firstLineTopY = lastLineTopY - static_cast<int>(lines.size() - 1) * (capHeight + kLineGap);
+
+  int lineTopY = firstLineTopY;
+  for (const auto& line : lines) {
+    int cursorX = startX;
+    for (size_t i = 0; i < line.size(); ++i) {
+      const auto* g = findGlyph(line[i]);
+      if (!g) continue;
+      if ((cursorX - startX) + g->advance > maxW) break;
+      drawStampGlyph(renderer, g, cursorX, lineTopY);
+      cursorX += g->advance + kTracking;
+    }
+    lineTopY += capHeight + kLineGap;
+  }
+}
+
 void SleepActivity::renderDefaultSleepScreen() const {
   if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
       SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
     renderBlankSleepScreen();
   }
 
-  const auto pageWidth = renderer.getScreenWidth();
-  const auto pageHeight = renderer.getScreenHeight();
+  // Identify the currently active or most recently read book.
+  std::string bookPath = APP_STATE.openEpubPath;
+  std::string bookTitle;
+  std::string bookAuthor;
+  const auto& recents = RECENT_BOOKS.getBooks();
+  for (const auto& b : recents) {
+    if (!bookPath.empty() && b.path == bookPath) {
+      bookTitle = b.title;
+      bookAuthor = b.author;
+      break;
+    }
+  }
+  if (bookTitle.empty() && !recents.empty()) {
+    if (bookPath.empty()) bookPath = recents.front().path;
+    bookTitle = recents.front().title;
+    bookAuthor = recents.front().author;
+  }
 
   renderer.clearScreen();
-  renderer.drawImage(Logo120, (pageWidth - 120) / 2, (pageHeight - 120) / 2, 120, 120);
-  renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 70, tr(STR_CROSSPOINT), true, EpdFontFamily::BOLD);
-  renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 95, tr(STR_SLEEPING));
 
-  // Make sleep screen dark unless light is selected in settings
-  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) {
-    renderer.invertScreen();
+  // Thick solid frame flush at the edge of the screen.
+  constexpr int kEdgeBorderPx = 28;
+  renderer.drawRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), kEdgeBorderPx, true);
+
+  // Optional per-book custom BMP illustration sidecar: <bookPathWithoutExt>.glyph.bmp
+  bool drewCustom = false;
+  if (!bookPath.empty()) {
+    const size_t dot = bookPath.find_last_of('.');
+    const std::string sidecar = (dot != std::string::npos ? bookPath.substr(0, dot) : bookPath) + ".glyph.bmp";
+    HalFile file;
+    if (Storage.openFileForRead("SLP", sidecar, file)) {
+      Bitmap bmp(file);
+      if (bmp.parseHeaders() == BmpReaderError::Ok) {
+        const int maxSide = std::min(renderer.getScreenWidth(), renderer.getScreenHeight()) * 2 / 3;
+        const int drawW = std::min(bmp.getWidth(), maxSide);
+        const int drawH = std::min(bmp.getHeight(), maxSide);
+        const int x = (renderer.getScreenWidth() - drawW) / 2;
+        const int y = (renderer.getScreenHeight() - drawH) / 2 - 42;
+        drewCustom = renderer.drawBitmap(bmp, x, y, drawW, drawH);
+      }
+      file.close();
+    }
   }
+
+  if (!drewCustom) {
+    const uint8_t* glyph = selectBookGlyph(bookPath, bookTitle, bookAuthor);
+    drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, -42);
+  }
+
+  const int progress = bookPath.empty() ? -1 : loadBookProgress(bookPath);
+  const int pctWidth = drawLockProgressStamp(renderer, progress, kEdgeBorderPx);
+  const int authorTopY = drawLockAuthorStamp(renderer, bookAuthor, kEdgeBorderPx, pctWidth);
+  drawLockTitleStamp(renderer, bookTitle, kEdgeBorderPx, authorTopY);
 
   renderer.displayBuffer(kSleepClean);
 }
