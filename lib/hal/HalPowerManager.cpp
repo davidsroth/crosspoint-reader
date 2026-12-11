@@ -156,6 +156,11 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 
   if (wakeOnHeldButton) {
     freeink::PowerManager::armPowerButtonWakeup();
+#if FREEINK_DEVICE_PICCO
+    // Also arm a 10 ms timer wake so a quick double-tap that already released
+    // before entering deepSleep() still completes its wake cleanly.
+    esp_sleep_enable_timer_wakeup(10ULL * 1000);
+#endif
     freeink::PowerManager::deepSleep();
   }
   // Waits for the power button to be physically released (so holding it doesn't
@@ -195,13 +200,26 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
     gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     if (digitalRead(powerPin) == LOW) {
-      // Require a brief ~120 ms hold on the lock screen to wake (ignore momentary bumps).
-      constexpr unsigned long USB_WAKE_HOLD_MS = 120;
+      // Accept either a deliberate hold (>= 280 ms) OR a double-tap (second
+      // press within 450 ms of releasing the first tap) to wake from USB sleep.
+      constexpr unsigned long USB_WAKE_HOLD_MS = 280;
+      constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 450;
+      constexpr unsigned long USB_TAP_DEBOUNCE_MS = 20;
       const unsigned long holdStart = millis();
       while (digitalRead(powerPin) == LOW && (millis() - holdStart) < USB_WAKE_HOLD_MS) {
-        delay(10);
+        delay(5);
       }
-      if (digitalRead(powerPin) == LOW) return true;
+      if (digitalRead(powerPin) == LOW) return true;  // deliberate hold
+      // First tap released: wait for a second tap within the double-tap window.
+      delay(USB_TAP_DEBOUNCE_MS);
+      const unsigned long tapWindowStart = millis();
+      while ((millis() - tapWindowStart) < USB_DOUBLE_TAP_WINDOW_MS) {
+        if (digitalRead(powerPin) == LOW) {
+          delay(USB_TAP_DEBOUNCE_MS);
+          if (digitalRead(powerPin) == LOW) return true;  // double-tap wake
+        }
+        delay(5);
+      }
     }
   }
   return false;

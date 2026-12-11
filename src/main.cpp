@@ -716,7 +716,9 @@ void setup() {
   // EEGO A4 & Picco: require a deliberate hold on the lock screen to wake
   // (preventing pocket bumps while keeping single-click-to-lock when awake).
   constexpr unsigned long EEGO_WAKE_HOLD_MS = 400;
-  constexpr unsigned long PICCO_WAKE_HOLD_MS = 100;
+  constexpr unsigned long PICCO_WAKE_HOLD_MS = 80;
+  constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 500;
+  constexpr unsigned long PICCO_TAP_DEBOUNCE_MS = 20;
   bool eegoWakeHeld = true;
   if (BoardConfig::isEegoA4() && wakeupReason == HalGPIO::WakeupReason::PowerButton) {
     while (millis() < EEGO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
@@ -724,8 +726,26 @@ void setup() {
   }
   bool piccoWakeHeld = true;
   if (BoardConfig::isPicco() && wakeupReason == HalGPIO::WakeupReason::PowerButton && !gpio.isUsbConnected()) {
+    // Accept either a deliberate hold (still pressed after ~200 ms boot + 80 ms)
+    // OR a double-tap (Tap #1 released, Tap #2 pressed within 500 ms).
     while (millis() < PICCO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
-    piccoWakeHeld = gpio.isPowerButtonPhysicallyPressed();
+    if (gpio.isPowerButtonPhysicallyPressed()) {
+      piccoWakeHeld = true;
+    } else {
+      piccoWakeHeld = false;
+      delay(PICCO_TAP_DEBOUNCE_MS);
+      const unsigned long tapWindowStart = millis();
+      while ((millis() - tapWindowStart) < PICCO_DOUBLE_TAP_WINDOW_MS) {
+        if (gpio.isPowerButtonPhysicallyPressed()) {
+          delay(PICCO_TAP_DEBOUNCE_MS);
+          if (gpio.isPowerButtonPhysicallyPressed()) {
+            piccoWakeHeld = true;
+            break;
+          }
+        }
+        delay(5);
+      }
+    }
   }
 
   // X4 Pro and X4 Classic both map BTN_UP to GPIO0 — an ESP32-S3 boot strap — so
