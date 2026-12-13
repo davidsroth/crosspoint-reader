@@ -65,6 +65,7 @@
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
+#include "util/DictionaryRegistry.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
@@ -914,6 +915,16 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
+  if (SETTINGS.dictionaryName[0] == '\0') {
+    std::vector<DictionaryEntry> dicts;
+    DictionaryRegistry::discover(dicts);
+    if (!dicts.empty()) {
+      strncpy(SETTINGS.dictionaryName, dicts[0].name.c_str(), sizeof(SETTINGS.dictionaryName) - 1);
+      SETTINGS.dictionaryName[sizeof(SETTINGS.dictionaryName) - 1] = '\0';
+      SETTINGS.saveToFile();
+      LOG_INF("DICT", "Auto-selected dictionary: %s", SETTINGS.dictionaryName);
+    }
+  }
   // Push the saved timezone's POSIX rule into the clock (migrating the legacy
   // UTC-offset setting on first boot after the update).
   timezones::applyToClock();
