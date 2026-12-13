@@ -46,23 +46,24 @@ Rect homeBottomBarRect(const Rect& content, int pageHeight, const ThemeMetrics& 
 }
 
 Rect homeHeroBounds(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
-  // Compact top band for the 238 px clock/date/weather hero so the Currently
-  // Reading card sits cleanly higher up in the middle of the screen.
-  const int topY = metrics.topPadding + metrics.batteryHeight + 12;
+  // Keep the Clock/Date/Weather hero pinned at its exact upper position
+  // (~y=120..358) regardless of where the Currently Reading card sits below.
+  const int topY = metrics.topPadding + metrics.batteryHeight + 14;
   const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
-  const int maxHero = std::max(0, bar.y - topY - metrics.homeCoverTileHeight - 24);
-  const int heroH = std::min(268, maxHero);
+  const int available = std::max(0, bar.y - topY - metrics.homeCoverTileHeight - 20);
+  const int heroH = std::max(246, available);
   return Rect{content.x, topY, content.width, heroH};
 }
 
 int homeCoverTop(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  // Place the Currently Reading card so the gap below the top Clock/Weather
+  // widget equals the gap above the bottom icon dock, without moving the hero.
   const Rect hero = homeHeroBounds(content, pageHeight, metrics);
   const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
-  const int bandTop = hero.y + hero.height;
-  const int slack = std::max(0, bar.y - bandTop - metrics.homeCoverTileHeight);
-  // Sit slightly above vertical midpoint (~30% down the remaining band) for
-  // balanced air between weather above and the icon dock below.
-  return bandTop + (slack * 3) / 10;
+  constexpr int kHeroHeight = 238;
+  const int heroVisualBottom = hero.y + std::max(0, (hero.height - kHeroHeight) / 2) - 4 + kHeroHeight;
+  const int gapSpace = bar.y - heroVisualBottom - metrics.homeCoverTileHeight;
+  return heroVisualBottom + std::max(0, gapSpace / 2);
 }
 
 Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
