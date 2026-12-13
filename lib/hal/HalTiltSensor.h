@@ -25,6 +25,7 @@ class HalTiltSensor {
   bool _hadActivity = false;       // Non-consuming flag for sleep timer
   bool _inTilt = false;            // Currently tilted past threshold
   bool _isAwake = false;           // Tracks power state
+  bool _gyroAwake = false;         // True when gyro is powered (vs accel-only)
   unsigned long _initMs = 0;       // Timestamp of sensor init
   unsigned long _lastTiltMs = 0;   // Debounce / cooldown
   unsigned long _wakeMs = 0;       // Timestamp of last wake() for stabilization
@@ -60,8 +61,8 @@ class HalTiltSensor {
   // Call after BoardConfig has selected the active device.
   void begin();
 
-  // Enables tilt polling state
-  bool wake();
+  // Enables tilt polling state (gyro + accel) or accel-only when gyro isn't needed
+  bool wake(bool needGyro = true);
 
   // Puts tilt polling state to sleep
   bool deepSleep();

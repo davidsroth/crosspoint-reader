@@ -43,12 +43,13 @@ void HalTiltSensor::begin() {
   LOG_INF("GYR", "SDK IMU initialized");
 }
 
-bool HalTiltSensor::wake() {
+bool HalTiltSensor::wake(const bool needGyro) {
   if (!_available) {
     return false;
   }
 
-  if (!_sdkImu.wake()) {
+  const bool ok = needGyro ? _sdkImu.wake() : _sdkImu.wakeAccelOnly();
+  if (!ok) {
     LOG_ERR("GYR", "IMU wake failed");
     return false;
   }
@@ -57,6 +58,7 @@ bool HalTiltSensor::wake() {
   _lastTiltMs = millis();
   _wakeMs = millis();
   _isAwake = true;
+  _gyroAwake = needGyro;
   return true;
 }
 
@@ -73,6 +75,7 @@ bool HalTiltSensor::deepSleep() {
   clearPendingEvents();
   _inTilt = false;
   _isAwake = false;
+  _gyroAwake = false;
   return true;
 }
 
@@ -85,9 +88,9 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
   const bool wantAutoRotate = _autoRotateEnabled && inReader;
   const bool wantAwake = wantTilt || wantAutoRotate;
 
-  // State machine: wake up or sleep based on whether reader needs IMU
-  if (wantAwake && !_isAwake) {
-    _isAwake = wake();
+  // State machine: wake up (accel-only when tilt page turn is off) or sleep outside reader
+  if (wantAwake && (!_isAwake || _gyroAwake != wantTilt)) {
+    _isAwake = wake(wantTilt);
     _candidateOrientation = 0xFF;
     _candidateSinceMs = 0;
     _gravityFilterInit = false;
@@ -152,7 +155,7 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
 
       if ((now - _lastAccelLogMs) >= 1500) {
         _lastAccelLogMs = now;
-        LOG_INF("IMU", "accel filt=(%.2f,%.2f,%.2f) raw=(%.2f,%.2f,%.2f) orient=%u", _filtAx, _filtAy, _filtAz, ax, ay,
+        LOG_DBG("IMU", "accel filt=(%.2f,%.2f,%.2f) raw=(%.2f,%.2f,%.2f) orient=%u", _filtAx, _filtAy, _filtAz, ax, ay,
                 az, orientation);
       }
 

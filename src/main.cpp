@@ -1333,6 +1333,65 @@ void loop() {
     activityManager.requestUpdate();
   }
 
+  // Global two-finger vertical drag -> live frontlight brightness up/down.
+  // Works in every orientation (Portrait, Inverted, Landscape) without any
+  // e-ink refresh; suppresses stray touch taps on release and persists once.
+  if (Frontlight.present()) {
+    static bool twoFingerActive = false;
+    static bool twoFingerAdjusted = false;
+    static int twoFingerAnchorY = 0;
+    static int twoFingerStartBrightness = 0;
+    static int twoFingerLastBrightness = 0;
+
+    int tfX = 0;
+    int tfY = 0;
+    if (mappedInputManager.getScreenTwoFingerCenter(tfX, tfY)) {
+      if (!twoFingerActive) {
+        twoFingerActive = true;
+        twoFingerAdjusted = false;
+        twoFingerAnchorY = tfY;
+        twoFingerStartBrightness = Frontlight.isOn() ? static_cast<int>(SETTINGS.frontlightBrightness) : 0;
+        twoFingerLastBrightness = twoFingerStartBrightness;
+      } else {
+        const int dy = twoFingerAnchorY - tfY;  // positive = dragging UP
+        constexpr int kDeadzonePx = 14;
+        if (twoFingerAdjusted || std::abs(dy) >= kDeadzonePx) {
+          twoFingerAdjusted = true;
+          gpio.suppressTouchContact();
+          lastActivityTime = millis();
+          const int spanPx = std::max(160, (renderer.getScreenHeight() * 55) / 100);
+          const int effectiveDy = dy > 0 ? (dy - kDeadzonePx) : (dy + kDeadzonePx);
+          const int rawTarget = twoFingerStartBrightness + (effectiveDy * 100) / spanPx;
+          const int clamped = std::clamp(rawTarget, 0, 100);
+          const int stepped = (clamped == 0 || clamped == 100) ? clamped : ((clamped + 1) / 2) * 2;
+          if (stepped != twoFingerLastBrightness) {
+            twoFingerLastBrightness = stepped;
+            if (stepped == 0) {
+              Frontlight.setOn(false);
+            } else {
+              if (!Frontlight.isOn()) Frontlight.setOn(true);
+              Frontlight.setBrightness(static_cast<uint8_t>(stepped));
+            }
+          }
+        }
+      }
+      if (twoFingerAdjusted) {
+        return;  // Don't pass two-finger brightness drag to the active UI
+      }
+    } else if (twoFingerActive) {
+      twoFingerActive = false;
+      if (twoFingerAdjusted) {
+        twoFingerAdjusted = false;
+        if (twoFingerLastBrightness > 0 && SETTINGS.frontlightBrightness != twoFingerLastBrightness) {
+          SETTINGS.frontlightBrightness = static_cast<uint8_t>(twoFingerLastBrightness);
+          SETTINGS.saveToFile();
+        }
+        LOG_INF("LIGHT", "Two-finger brightness -> %d%% (%s)", twoFingerLastBrightness,
+                Frontlight.isOn() ? "on" : "off");
+      }
+    }
+  }
+
   const unsigned long activityStartTime = millis();
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;

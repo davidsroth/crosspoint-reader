@@ -259,6 +259,22 @@ bool HalGPIO::wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEn
   return inputMgr.wasSwipe(nxStart, nyStart, nxEnd, nyEnd);
 }
 
+bool HalGPIO::getTwoFingerCenter(float& nx, float& ny) const {
+  const auto snap = inputMgr.getTouchSnapshot();
+  if (snap.count != 2 || !snap.points[0].point.valid || !snap.points[1].point.valid) {
+    return false;
+  }
+  const auto& t = BoardConfig::ACTIVE.touch;
+  const float w = (t.rawMaxX > t.rawMinX) ? static_cast<float>(t.rawMaxX - t.rawMinX) : 1.0f;
+  const float h = (t.rawMaxY > t.rawMinY) ? static_cast<float>(t.rawMaxY - t.rawMinY) : 1.0f;
+  const float avgX = 0.5f * (static_cast<float>(snap.points[0].point.x) + static_cast<float>(snap.points[1].point.x));
+  const float avgY = 0.5f * (static_cast<float>(snap.points[0].point.y) + static_cast<float>(snap.points[1].point.y));
+  const auto clamp01 = [](const float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+  nx = clamp01(avgX / w);
+  ny = clamp01(avgY / h);
+  return true;
+}
+
 bool HalGPIO::wasTouchActivity() const {
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
   if (tapPhase != 0) return true;
