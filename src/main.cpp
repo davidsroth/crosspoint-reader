@@ -736,7 +736,9 @@ void setup() {
   silentRebootTarget = 0;
   silentRebootPayload = 0;
 
+  const unsigned long tWakeDone = millis();
   gpio.begin();
+  const unsigned long tGpioDone = millis();
   powerManager.begin();
 
   // Board TX-power ceiling. It can only be set once WiFi has started, so it is
@@ -795,6 +797,7 @@ void setup() {
     activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
     return;
   }
+  LOG_INF("WAKE", "boot timings: wake=%lu gpio=%lu sd=%lu ms", tWakeDone, tGpioDone, millis());
 
   HalSystem::checkPanic();
 
