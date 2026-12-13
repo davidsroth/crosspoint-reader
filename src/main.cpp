@@ -667,6 +667,11 @@ void enterDeepSleep(bool fromTimeout = false) {
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
 }
 
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+#include <driver/rtc_io.h>
+#include <ulp_common.h>
+#endif
+
 static bool s_piccoDisplayBegunEarly = false;
 
 void setupDisplayAndFonts(bool seamless = false) {
@@ -720,6 +725,20 @@ void setup() {
   // and would swallow the second tap of a crisp double-click!
   bool piccoWakeHeld = true;
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  // Always stop the ULP wake timer and hand GPIO2 cleanly back from RTC hold to
+  // digital GPIO immediately on boot.
+  {
+    const auto pwrPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
+    ulp_timer_stop();
+    if (pwrPin >= 0) {
+      rtc_gpio_hold_dis(pwrPin);
+      rtc_gpio_deinit(pwrPin);
+      pinMode(pwrPin, INPUT_PULLUP);
+    }
+  }
+  // If woken by ULP, the coprocessor already verified the double-click or hold
+  // at 100 Hz during deep sleep — boot immediately with zero wait!
+  // Fallback EXT1 path kept if ULP fallback was ever used.
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP &&
       (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ||
        esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)) {

@@ -17,6 +17,12 @@
 
 #if FREEINK_DEVICE_PICCO
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp32s3/ulp.h>
+#include <soc/rtc_cntl_reg.h>
+#include <soc/rtc_io_channel.h>
+#include <soc/rtc_io_reg.h>
+#include <ulp_common.h>
 #endif
 
 #if FREEINK_DEVICE_PAPERMONO
@@ -166,6 +172,120 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 #endif
     freeink::PowerManager::deepSleep();
   }
+#if FREEINK_DEVICE_PICCO
+  // Run a tiny 100 Hz ULP-FSM state machine (~30 uA) in RTC_SLOW_MEM while the
+  // main ESP32-S3 is in deep sleep. Detecting Tap #1 + Tap #2 (or >=250 ms hold)
+  // in the ULP coprocessor means:
+  //   1. Fast double-clicks (100-220 ms) can NEVER be swallowed by the ~220 ms
+  //      ESP32-S3 ROM/bootloader startup.
+  //   2. Accidental single pocket bumps never wake the main CPU at all.
+  {
+    const auto pin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
+    pinMode(pin, INPUT_PULLUP);
+    unsigned long highSince = millis();
+    while ((millis() - highSince) < 20) {
+      if (digitalRead(pin) == LOW) highSince = millis();
+      delay(2);
+    }
+
+    enum {
+      L_STATE_IDLE = 1,
+      L_STATE_TAP1 = 2,
+      L_TAP1_REL = 3,
+      L_RESET_IDLE = 4,
+      L_DO_WAKE = 5,
+      L_DONE = 6,
+    };
+    constexpr uint32_t ULP_VAR_STATE = 120;  // 0=IDLE, 1=TAP1_DOWN, 2=WAIT_TAP2
+    constexpr uint32_t ULP_VAR_CNT = 121;    // 10 ms tick counter
+    constexpr uint8_t PIN_BIT = RTC_GPIO_IN_NEXT_S + RTCIO_GPIO2_CHANNEL;
+
+    const ulp_insn_t prog[] = {
+        I_MOVI(R3, 0),
+        I_RD_REG(RTC_GPIO_IN_REG, PIN_BIT, PIN_BIT),  // R0 = GPIO2 (0=pressed, 1=released)
+        I_MOVR(R2, R0),
+        I_LD(R0, R3, ULP_VAR_STATE),
+        M_BE(L_STATE_IDLE, 0),
+        M_BE(L_STATE_TAP1, 1),
+
+        // STATE == 2: WAIT_TAP2 (listen up to 650 ms for Tap #2)
+        I_MOVR(R0, R2),
+        M_BE(L_DO_WAKE, 0),  // pressed -> double-click confirmed!
+        I_LD(R0, R3, ULP_VAR_CNT),
+        I_ADDI(R0, R0, 1),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        M_BG(L_RESET_IDLE, 65),  // > 650 ms -> timeout back to IDLE
+        I_HALT(),
+
+        // STATE == 0: IDLE
+        M_LABEL(L_STATE_IDLE),
+        I_MOVR(R0, R2),
+        M_BG(L_DONE, 0),  // still HIGH -> halt immediately
+        I_MOVI(R0, 1),
+        I_ST(R0, R3, ULP_VAR_STATE),
+        I_MOVI(R0, 0),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        I_HALT(),
+
+        // STATE == 1: TAP1_DOWN
+        M_LABEL(L_STATE_TAP1),
+        I_MOVR(R0, R2),
+        M_BG(L_TAP1_REL, 0),  // released -> move to WAIT_TAP2
+        I_LD(R0, R3, ULP_VAR_CNT),
+        I_ADDI(R0, R0, 1),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        M_BG(L_DO_WAKE, 24),  // held >= 250 ms -> deliberate hold wake!
+        I_HALT(),
+
+        // Tap #1 released -> WAIT_TAP2
+        M_LABEL(L_TAP1_REL),
+        I_MOVI(R0, 2),
+        I_ST(R0, R3, ULP_VAR_STATE),
+        I_MOVI(R0, 0),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        I_HALT(),
+
+        // Timeout -> IDLE
+        M_LABEL(L_RESET_IDLE),
+        I_MOVI(R0, 0),
+        I_ST(R0, R3, ULP_VAR_STATE),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        I_HALT(),
+
+        // Wake main CPU & stop ULP timer
+        M_LABEL(L_DO_WAKE),
+        I_MOVI(R0, 0),
+        I_ST(R0, R3, ULP_VAR_STATE),
+        I_ST(R0, R3, ULP_VAR_CNT),
+        I_WAKE(),
+        I_END(),
+
+        M_LABEL(L_DONE),
+        I_HALT(),
+    };
+
+    ulp_timer_stop();
+    rtc_gpio_init(pin);
+    rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(pin);
+    rtc_gpio_pullup_en(pin);
+    rtc_gpio_hold_en(pin);
+
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+
+    RTC_SLOW_MEM[ULP_VAR_STATE] = 0;
+    RTC_SLOW_MEM[ULP_VAR_CNT] = 0;
+    size_t progSize = sizeof(prog) / sizeof(ulp_insn_t);
+    if (ulp_process_macros_and_load(0, prog, &progSize) == ESP_OK && ulp_set_wakeup_period(0, 10000) == ESP_OK &&
+        ulp_run(0) == ESP_OK && esp_sleep_enable_ulp_wakeup() == ESP_OK) {
+      freeink::PowerManager::deepSleep();
+    }
+    // Fallback if ULP setup ever fails
+    rtc_gpio_hold_dis(pin);
+    rtc_gpio_deinit(pin);
+  }
+#endif
   // Waits for the power button to be physically released (so holding it doesn't
   // immediately wake the device again), then arms the wake source and sleeps.
   freeink::PowerManager::deepSleepUntilPowerButton();

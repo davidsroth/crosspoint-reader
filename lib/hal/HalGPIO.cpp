@@ -361,6 +361,7 @@ HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {
 
   if (resetReason == ESP_RST_DEEPSLEEP &&
       (wakeupCause == ESP_SLEEP_WAKEUP_GPIO || wakeupCause == ESP_SLEEP_WAKEUP_EXT1 ||
+       wakeupCause == ESP_SLEEP_WAKEUP_ULP ||
        (BoardConfig::isPicco() && usbConnected && wakeupCause == ESP_SLEEP_WAKEUP_TIMER))) {
     return WakeupReason::PowerButton;
   }
