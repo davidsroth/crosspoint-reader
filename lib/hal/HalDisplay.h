@@ -78,6 +78,7 @@ class HalDisplay {
   bool isInverted() const;
 
   // Power management
+  void requestResync();
   void powerOffBetweenFrames();
   void deepSleep();
   // Power the panel down between frames, keeping its image; the next paint wakes it.

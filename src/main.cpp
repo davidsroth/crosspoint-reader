@@ -640,6 +640,9 @@ void enterDeepSleep(bool fromTimeout = false) {
       Frontlight.setOn(true);
     }
     bleturner::begin(pageturner::host, SETTINGS.ble);
+    // Run our clean 22-frame wake waveform (old = ~fb) on the first resumed
+    // frame so the 28 px black lock-screen border clears with zero ghosting.
+    display.requestResync();
     if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) {
       activityManager.goToReader(APP_STATE.openEpubPath, true);
     } else {
@@ -721,27 +724,33 @@ void setup() {
       const auto pwrDown = [pwrPin]() { return digitalRead(pwrPin) == LOW; };
       constexpr unsigned long PICCO_WAKE_HOLD_MS = 180;
       constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 600;
-      constexpr unsigned long PICCO_TAP_DEBOUNCE_MS = 15;
       const unsigned long checkStart = millis();
       while ((millis() - checkStart) < PICCO_WAKE_HOLD_MS && pwrDown()) {
-        delay(5);
+        delay(2);
       }
       if (pwrDown()) {
         piccoWakeHeld = true;  // deliberate hold
       } else {
-        // First tap released: listen up to 600 ms for a second tap (double-click wake).
+        // Confirm clean release (>= 10 ms continuous HIGH), then listen up to
+        // 600 ms for Tap #2 (accepting any >= 4 ms continuous LOW = 2 samples).
         piccoWakeHeld = false;
-        delay(PICCO_TAP_DEBOUNCE_MS);
+        unsigned long highSince = millis();
+        while ((millis() - highSince) < 10) {
+          if (pwrDown()) highSince = millis();
+          delay(2);
+        }
         const unsigned long tapWindowStart = millis();
+        int lowCount = 0;
         while ((millis() - tapWindowStart) < PICCO_DOUBLE_TAP_WINDOW_MS) {
           if (pwrDown()) {
-            delay(PICCO_TAP_DEBOUNCE_MS);
-            if (pwrDown()) {
+            if (++lowCount >= 2) {
               piccoWakeHeld = true;
               break;
             }
+          } else {
+            lowCount = 0;
           }
-          delay(5);
+          delay(2);
         }
       }
     }

@@ -82,6 +82,8 @@ void HalDisplay::setInverted(bool inverted) { einkDisplay.setInverted(inverted);
 
 bool HalDisplay::isInverted() const { return einkDisplay.isInverted(); }
 
+void HalDisplay::requestResync() { einkDisplay.requestResync(); }
+
 void HalDisplay::powerOffBetweenFrames() { einkDisplay.powerOffBetweenFrames(); }
 
 void HalDisplay::deepSleep() { einkDisplay.deepSleep(); }
