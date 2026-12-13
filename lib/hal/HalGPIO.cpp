@@ -85,7 +85,7 @@ HalGPIO::DeviceType detectDeviceTypeWithFingerprint() {
 
 }  // namespace
 
-void HalGPIO::begin() {
+void HalGPIO::begin(const bool deferTouch) {
 #if FREEINK_MCU_C3
   _deviceType = detectDeviceTypeWithFingerprint();
   BoardConfig::selectDevice(deviceIsX3() ? BoardConfig::Board::XteinkX3 : BoardConfig::Board::XteinkX4);
@@ -111,7 +111,7 @@ void HalGPIO::begin() {
   if (BoardConfig::ACTIVE.usbDetect >= 0 && !BoardConfig::ACTIVE.usbDetectActiveHigh) {
     pinMode(BoardConfig::ACTIVE.usbDetect, INPUT_PULLUP);
   }
-  inputMgr.begin();
+  inputMgr.begin(deferTouch);
 #if FREEINK_DEVICE_LILYGO
   // T5S3 IO48 key sits behind the PCA9535 expander. Mirrors BoardT5S3::begin(), which also
   // re-inits I2C/SPI and is unsafe to call here. inputMgr.begin() has started Wire.
@@ -254,6 +254,8 @@ unsigned long HalGPIO::lastTouchHeldMs() const {
 #endif
   return inputMgr.lastTouchHeldMs();
 }
+
+void HalGPIO::beginTouch() { inputMgr.beginTouch(); }
 
 bool HalGPIO::wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const {
   return inputMgr.wasSwipe(nxStart, nyStart, nxEnd, nyEnd);

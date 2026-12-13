@@ -592,11 +592,20 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   APP_STATE.saveToFile();
 
+  // Picco: snapshot the current reader page framebuffer *before* goToSleep()
+  // overwrites it with the lock screen, so wake can blast the page straight
+  // onto glass (~0.5 s) while touch + EPUB load silently behind the waveform.
+  const bool piccoSavedReaderWakeFrame =
+      BoardConfig::isPicco() && APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty();
+  if (piccoSavedReaderWakeFrame) {
+    saveSleepFrameBuffer();
+  }
+
   activityManager.goToSleep(fromTimeout);
 
   if (isQuickResumeSleep) {
     saveSleepFrameBuffer();
-  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
+  } else if (!piccoSavedReaderWakeFrame && Storage.exists(SLEEP_FRAME_FILE)) {
     // A stale Quick Resume frame must not replace the selected sleep screen during wake.
     Storage.remove(SLEEP_FRAME_FILE);
   }
@@ -737,7 +746,9 @@ void setup() {
   silentRebootPayload = 0;
 
   const unsigned long tWakeDone = millis();
-  gpio.begin();
+  // Picco: defer the ~190 ms TMA525C touch controller reset so it overlaps
+  // completely with the first non-blocking e-ink wake waveform.
+  gpio.begin(/*deferTouch=*/BoardConfig::isPicco());
   const unsigned long tGpioDone = millis();
   powerManager.begin();
 
@@ -949,6 +960,17 @@ void setup() {
           // the baseline for the first reader paint without refreshing the panel.
           renderer.cleanupGrayscaleWithFrameBuffer();
           allowFastInitialReaderRefresh = true;
+        } else if (BoardConfig::isPicco()) {
+          // Instant-on reader wake: fire the saved 48 KB page framebuffer onto
+          // glass asynchronously right now (~315 ms waveform), then bring up
+          // touch (~190 ms) and open the EPUB in parallel while the panel draws!
+          if (display.supportsAsyncRefresh()) {
+            display.displayBufferAsync(HalDisplay::FAST_REFRESH);
+            gpio.beginTouch();
+          } else {
+            display.displayBuffer(HalDisplay::FAST_REFRESH);
+          }
+          allowFastInitialReaderRefresh = true;
         }
       } else {
         // With the fading fix the X3 wake refresh is not promoted to HALF, and
@@ -1001,6 +1023,14 @@ void setup() {
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
     activityManager.goToReader(path, allowFastInitialReaderRefresh);
+  }
+
+  // Finish deferred Picco touch bring-up (hidden inside Home/Boot/Reader's
+  // async wake refresh!) and wait for the first frame to complete before loop().
+  if (BoardConfig::isPicco()) {
+    gpio.beginTouch();
+    display.waitRefreshComplete();
+    LOG_INF("WAKE", "fully interactive at %lu ms", millis());
   }
 
   if (resume == BootResume::Silent) {
