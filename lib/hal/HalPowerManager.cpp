@@ -172,69 +172,98 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 }
 
 #if FREEINK_DEVICE_PICCO
-// ponytail: 30 s poll; the SGM41562 status is I2C-only, so USB unplug and
-// charge progress are only seen when the timer fires.
-static constexpr uint64_t USB_HOLD_POLL_US = 30ULL * 1000 * 1000;
-
 bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent)) const {
   if (!gpio.isUsbConnected()) return false;
-  LOG_DBG("PWR", "USB power present, holding in light sleep");
+  LOG_DBG("PWR", "USB power present, holding in low-clock sleep poll");
   const auto powerPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
-  // The press that requested sleep may still be down; it must not end the hold.
-  while (digitalRead(powerPin) == LOW) delay(10);  // Picco power button is active-low
+  pinMode(powerPin, INPUT_PULLUP);
+  // Wait for the sleep-initiating click to cleanly release (>= 20 ms HIGH).
+  unsigned long highSince = millis();
+  while ((millis() - highSince) < 20) {
+    if (digitalRead(powerPin) == LOW) highSince = millis();
+    delay(2);
+  }
+
+  // Drop CPU to 80 MHz while polling on USB power instead of esp_light_sleep_start():
+  // light sleep cuts digital GPIO / USB-CDC clocks and makes subsequent double-clicks
+  // drop until the 30 s timer expires. Polling at 3 ms keeps double-click detection
+  // 100% deterministic while drawing negligible current from the 5V USB-C rail.
+  const uint32_t savedCpuMhz = getCpuFrequencyMhz();
+  setCpuFrequencyMhz(80);
+  const auto restoreCpu = [savedCpuMhz]() {
+    if (savedCpuMhz > 80) setCpuFrequencyMhz(savedCpuMhz);
+  };
+
   const BatteryMonitor battery;
   int lastCharging = -1;
   int lastPercent = -1;
-  while (gpio.isUsbConnected()) {
-    const bool charging = battery.isCharging();
-    const uint16_t percent = getBatteryPercentage();
-    if (static_cast<int>(charging) != lastCharging || percent != lastPercent) {
-      lastCharging = charging;
-      lastPercent = percent;
-      if (onStatus) onStatus(charging, percent);
+  unsigned long lastUsbCheckMs = 0;
+
+  constexpr unsigned long USB_POLL_INTERVAL_MS = 1000;
+  constexpr unsigned long USB_WAKE_HOLD_MS = 240;
+  constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 650;
+
+  while (true) {
+    const unsigned long now = millis();
+    if (lastUsbCheckMs == 0 || (now - lastUsbCheckMs) >= USB_POLL_INTERVAL_MS) {
+      lastUsbCheckMs = now;
+      if (!gpio.isUsbConnected()) {
+        restoreCpu();
+        return false;
+      }
+      const bool charging = battery.isCharging();
+      const uint16_t percent = getBatteryPercentage();
+      if (static_cast<int>(charging) != lastCharging || percent != lastPercent) {
+        lastCharging = charging;
+        lastPercent = percent;
+        if (onStatus) onStatus(charging, percent);
+      }
     }
-    esp_sleep_enable_timer_wakeup(USB_HOLD_POLL_US);
-    gpio_wakeup_enable(powerPin, GPIO_INTR_LOW_LEVEL);
-    esp_sleep_enable_gpio_wakeup();
-    esp_light_sleep_start();
-    const auto wakeCause = esp_sleep_get_wakeup_cause();
-    gpio_wakeup_disable(powerPin);
-    // gpio_wakeup_disable() keeps the LOW_LEVEL type, and a later pinMode() would
-    // enable it as an interrupt that storms while the button is held.
-    gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    if (wakeCause == ESP_SLEEP_WAKEUP_GPIO || digitalRead(powerPin) == LOW) {
-      // Accept either a deliberate hold (>= 260 ms) OR a double-click (second
-      // press within 600 ms of releasing the first tap). Checking wakeCause
-      // guarantees even a super-crisp light 1st tap that already released before
-      // light-sleep clocks resumed is never dropped!
-      constexpr unsigned long USB_WAKE_HOLD_MS = 260;
-      constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 600;
+
+    // Detect Tap #1 (>= 2 consecutive LOW samples = >= 6 ms)
+    if (digitalRead(powerPin) == LOW) {
+      delay(3);
+      if (digitalRead(powerPin) != LOW) {
+        delay(3);
+        continue;
+      }
+      // Tap #1 confirmed down: check for deliberate hold (>= 240 ms) or release
       const unsigned long holdStart = millis();
       while (digitalRead(powerPin) == LOW && (millis() - holdStart) < USB_WAKE_HOLD_MS) {
-        delay(2);
+        delay(3);
       }
-      if (digitalRead(powerPin) == LOW) return true;  // deliberate hold
-      // Confirm clean release (>= 10 ms continuous HIGH) so switch bounce never fakes Tap #2.
-      unsigned long highSince = millis();
-      while ((millis() - highSince) < 10) {
-        if (digitalRead(powerPin) == LOW) highSince = millis();
-        delay(2);
+      if (digitalRead(powerPin) == LOW) {
+        restoreCpu();
+        return true;  // deliberate hold wake
       }
-      // Listen up to 600 ms for Tap #2; accept any >= 4 ms continuous LOW (2 samples).
+      // Wait for clean release (>= 2 consecutive HIGH samples = >= 6 ms)
+      int highCount = 0;
+      const unsigned long relStart = millis();
+      while (highCount < 2 && (millis() - relStart) < 100) {
+        if (digitalRead(powerPin) == HIGH) {
+          ++highCount;
+        } else {
+          highCount = 0;
+        }
+        delay(3);
+      }
+      // Listen up to 650 ms for Tap #2 (>= 2 consecutive LOW samples = >= 6 ms)
       const unsigned long tapWindowStart = millis();
       int lowCount = 0;
       while ((millis() - tapWindowStart) < USB_DOUBLE_TAP_WINDOW_MS) {
         if (digitalRead(powerPin) == LOW) {
-          if (++lowCount >= 2) return true;  // crisp double-click wake!
+          if (++lowCount >= 2) {
+            restoreCpu();
+            return true;  // crisp double-click wake!
+          }
         } else {
           lowCount = 0;
         }
-        delay(2);
+        delay(3);
       }
     }
+    delay(3);
   }
-  return false;
 }
 #endif
 

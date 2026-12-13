@@ -627,10 +627,15 @@ void enterDeepSleep(bool fromTimeout = false) {
   const bool wakeOnHeldButton = holdSleepWhileUsbPowered();
   if (wakeOnHeldButton) {
     // Instant in-place USB-C resume: RAM, SDMMC, touch, and panel init are all
-    // still alive — skip the deep-sleep reboot cycle (~240 ms wake!).
-    while (gpio.isPowerButtonPhysicallyPressed()) delay(5);
+    // still alive — skip the deep-sleep reboot cycle (~300 ms wake!).
+    while (gpio.isPowerButtonPhysicallyPressed()) delay(3);
+    delay(15);
+    // Sync InputManager's edge state with the now-released power key so the
+    // wake double-click can never look like a fresh sleep click on the first loop().
+    gpio.update();
+    gpio.update();
     deepSleepInProgress = false;
-    allowSleepAt = millis() + 2000;
+    allowSleepAt = millis() + 600;
     lastActivityTime = millis();
     mappedInputManager.resetPowerButtonInput();
     APP_STATE.showBootScreen = true;
@@ -723,21 +728,33 @@ void setup() {
       pinMode(pwrPin, INPUT_PULLUP);
       const auto pwrDown = [pwrPin]() { return digitalRead(pwrPin) == LOW; };
       constexpr unsigned long PICCO_WAKE_HOLD_MS = 180;
-      constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 600;
-      const unsigned long checkStart = millis();
-      while ((millis() - checkStart) < PICCO_WAKE_HOLD_MS && pwrDown()) {
-        delay(2);
+      constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 650;
+      const bool downAtEntry = pwrDown();
+      if (downAtEntry) {
+        const unsigned long checkStart = millis();
+        while ((millis() - checkStart) < PICCO_WAKE_HOLD_MS && pwrDown()) {
+          delay(2);
+        }
       }
-      if (pwrDown()) {
+      if (downAtEntry && pwrDown()) {
         piccoWakeHeld = true;  // deliberate hold
       } else {
-        // Confirm clean release (>= 10 ms continuous HIGH), then listen up to
-        // 600 ms for Tap #2 (accepting any >= 4 ms continuous LOW = 2 samples).
+        // If Tap #1 was still down at setup() entry and just released, wait 2
+        // consecutive HIGH samples (4 ms) to clear switch bounce. If Tap #1 had
+        // ALREADY released during the ~46 ms ROM boot, skip the release wait so
+        // an immediate fast Tap #2 is never swallowed!
         piccoWakeHeld = false;
-        unsigned long highSince = millis();
-        while ((millis() - highSince) < 10) {
-          if (pwrDown()) highSince = millis();
-          delay(2);
+        if (downAtEntry) {
+          int highCount = 0;
+          const unsigned long relStart = millis();
+          while (highCount < 2 && (millis() - relStart) < 60) {
+            if (!pwrDown()) {
+              ++highCount;
+            } else {
+              highCount = 0;
+            }
+            delay(2);
+          }
         }
         const unsigned long tapWindowStart = millis();
         int lowCount = 0;
@@ -1354,8 +1371,8 @@ void loop() {
     if (!mappedInputManager.powerSleepRequested()) return;
   }
 
-  if (loopStartTime < allowSleepAt && BoardConfig::isPaperMono()) {
-    // The PMIC wake click can arrive after setup. Drop it before it can outlast the sleep guard.
+  if (loopStartTime < allowSleepAt && (BoardConfig::isPaperMono() || BoardConfig::isPicco())) {
+    // Drop residual wake-click edges during the brief post-wake guard window.
     mappedInputManager.resetPowerButtonInput();
   } else if (mappedInputManager.powerSleepClick()) {
     enterDeepSleep();
