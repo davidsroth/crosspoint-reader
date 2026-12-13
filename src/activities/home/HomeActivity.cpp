@@ -45,15 +45,22 @@ Rect homeBottomBarRect(const Rect& content, int pageHeight, const ThemeMetrics& 
   return Rect{barX, barY, barW, kBottomBarHeight};
 }
 
-int homeCoverTop(const Rect& /*content*/, int /*pageHeight*/, const ThemeMetrics& metrics) {
-  return metrics.homeTopPadding;
+Rect homeHeroBounds(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  // Hero clock, date, and weather live at the top of Home, cleanly below the
+  // top-right battery indicator, with the Currently Reading card centered below.
+  const int topY = metrics.topPadding + metrics.batteryHeight + 14;
+  const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
+  const int available = std::max(0, bar.y - topY - metrics.homeCoverTileHeight - 20);
+  const int heroH = std::max(246, available);
+  return Rect{content.x, topY, content.width, heroH};
 }
 
-Rect homeHeroBounds(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
-  const int topY = metrics.homeTopPadding + metrics.homeCoverTileHeight;
+int homeCoverTop(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
+  const Rect hero = homeHeroBounds(content, pageHeight, metrics);
   const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
-  const int bottomY = bar.y - 12;
-  return Rect{content.x, topY, content.width, std::max(0, bottomY - topY)};
+  const int bandTop = hero.y + hero.height;
+  const int slack = std::max(0, bar.y - bandTop - metrics.homeCoverTileHeight);
+  return bandTop + slack / 2;
 }
 
 Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
