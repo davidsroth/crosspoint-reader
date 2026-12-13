@@ -1417,6 +1417,17 @@ void loop() {
   const unsigned long activityStartTime = millis();
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;
+
+  // Power down warm EPD charge-pump rails once idle for 3 s (keeps rapid page
+  // turns and UI taps ~240 ms faster while protecting the panel between reads).
+  {
+    static unsigned long lastPoweredOffForActivity = 0;
+    constexpr unsigned long kPanelIdlePowerOffMs = 3000;
+    if (lastActivityTime != lastPoweredOffForActivity && (millis() - lastActivityTime) >= kPanelIdlePowerOffMs) {
+      lastPoweredOffForActivity = lastActivityTime;
+      display.powerOffBetweenFrames();
+    }
+  }
   // Time blocked in the activity (e.g. a synchronous download) is not idle
   // time, so it is not counted toward auto-sleep.
   lastActivityTime += activityDuration;
