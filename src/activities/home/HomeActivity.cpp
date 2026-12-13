@@ -46,12 +46,12 @@ Rect homeBottomBarRect(const Rect& content, int pageHeight, const ThemeMetrics& 
 }
 
 Rect homeHeroBounds(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
-  // Hero clock, date, and weather live at the top of Home, cleanly below the
-  // top-right battery indicator, with the Currently Reading card centered below.
-  const int topY = metrics.topPadding + metrics.batteryHeight + 14;
+  // Compact top band for the 238 px clock/date/weather hero so the Currently
+  // Reading card sits cleanly higher up in the middle of the screen.
+  const int topY = metrics.topPadding + metrics.batteryHeight + 12;
   const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
-  const int available = std::max(0, bar.y - topY - metrics.homeCoverTileHeight - 20);
-  const int heroH = std::max(246, available);
+  const int maxHero = std::max(0, bar.y - topY - metrics.homeCoverTileHeight - 24);
+  const int heroH = std::min(268, maxHero);
   return Rect{content.x, topY, content.width, heroH};
 }
 
@@ -60,7 +60,9 @@ int homeCoverTop(const Rect& content, int pageHeight, const ThemeMetrics& metric
   const Rect bar = homeBottomBarRect(content, pageHeight, metrics);
   const int bandTop = hero.y + hero.height;
   const int slack = std::max(0, bar.y - bandTop - metrics.homeCoverTileHeight);
-  return bandTop + slack / 2;
+  // Sit slightly above vertical midpoint (~30% down the remaining band) for
+  // balanced air between weather above and the icon dock below.
+  return bandTop + (slack * 3) / 10;
 }
 
 Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {

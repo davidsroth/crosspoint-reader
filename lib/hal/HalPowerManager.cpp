@@ -155,11 +155,14 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 #endif
 
   if (wakeOnHeldButton) {
-    freeink::PowerManager::armPowerButtonWakeup();
 #if FREEINK_DEVICE_PICCO
-    // Also arm a 10 ms timer wake so a quick double-tap that already released
-    // before entering deepSleep() still completes its wake cleanly.
+    // holdWhileUsbPowered() already verified a hold or double-click wake; use a
+    // clean 10 ms timer wake so the reset always classifies as verified even if
+    // the second click has already released.
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     esp_sleep_enable_timer_wakeup(10ULL * 1000);
+#else
+    freeink::PowerManager::armPowerButtonWakeup();
 #endif
     freeink::PowerManager::deepSleep();
   }
@@ -200,11 +203,11 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
     gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     if (digitalRead(powerPin) == LOW) {
-      // Accept either a deliberate hold (>= 280 ms) OR a double-tap (second
-      // press within 450 ms of releasing the first tap) to wake from USB sleep.
-      constexpr unsigned long USB_WAKE_HOLD_MS = 280;
-      constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 450;
-      constexpr unsigned long USB_TAP_DEBOUNCE_MS = 20;
+      // Accept either a deliberate hold (>= 260 ms) OR a double-click (second
+      // press within 550 ms of releasing the first tap) to wake from USB sleep.
+      constexpr unsigned long USB_WAKE_HOLD_MS = 260;
+      constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 550;
+      constexpr unsigned long USB_TAP_DEBOUNCE_MS = 15;
       const unsigned long holdStart = millis();
       while (digitalRead(powerPin) == LOW && (millis() - holdStart) < USB_WAKE_HOLD_MS) {
         delay(5);

@@ -30,6 +30,10 @@
 #endif
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+#include <esp_sleep.h>
+#include <esp_system.h>
+#endif
 #include <time.h>
 
 #include <algorithm>
@@ -663,6 +667,47 @@ void setupDisplayAndFonts(bool seamless = false) {
 void setup() {
   BoardConfig::holdPowerRails();
 
+  // Picco: sample power-button double-click / hold wake BEFORE gpio.begin(),
+  // because beginTma525c() blocks ~300-600 ms resetting the touch controller
+  // and would swallow the second tap of a crisp double-click!
+  bool piccoWakeHeld = true;
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+      (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ||
+       esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)) {
+    const int pwrPin = BoardConfig::ACTIVE.input.power;
+    if (pwrPin >= 0) {
+      pinMode(pwrPin, INPUT_PULLUP);
+      const auto pwrDown = [pwrPin]() { return digitalRead(pwrPin) == LOW; };
+      constexpr unsigned long PICCO_WAKE_HOLD_MS = 180;
+      constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 600;
+      constexpr unsigned long PICCO_TAP_DEBOUNCE_MS = 15;
+      const unsigned long checkStart = millis();
+      while ((millis() - checkStart) < PICCO_WAKE_HOLD_MS && pwrDown()) {
+        delay(5);
+      }
+      if (pwrDown()) {
+        piccoWakeHeld = true;  // deliberate hold
+      } else {
+        // First tap released: listen up to 600 ms for a second tap (double-click wake).
+        piccoWakeHeld = false;
+        delay(PICCO_TAP_DEBOUNCE_MS);
+        const unsigned long tapWindowStart = millis();
+        while ((millis() - tapWindowStart) < PICCO_DOUBLE_TAP_WINDOW_MS) {
+          if (pwrDown()) {
+            delay(PICCO_TAP_DEBOUNCE_MS);
+            if (pwrDown()) {
+              piccoWakeHeld = true;
+              break;
+            }
+          }
+          delay(5);
+        }
+      }
+    }
+  }
+#endif
+
 #ifdef ENABLE_SERIAL_LOG
 #ifdef CROSSPOINT_WAIT_FOR_USB_SERIAL
   // Development builds preserve reliable early CDC logs; release builds let
@@ -713,39 +758,13 @@ void setup() {
   // The Metalio boots after the button is released, so it skips the check.
   const bool wakeHoldVerified = wakeupReason != HalGPIO::WakeupReason::PowerButton || BoardConfig::isMetalioEInk4() ||
                                 gpio.verifyPowerButtonWakeup();
-  // EEGO A4 & Picco: require a deliberate hold on the lock screen to wake
-  // (preventing pocket bumps while keeping single-click-to-lock when awake).
+  // EEGO A4: require a deliberate hold on the lock screen to wake
+  // (Picco's double-click / hold check ran at top of setup() before touch init).
   constexpr unsigned long EEGO_WAKE_HOLD_MS = 400;
-  constexpr unsigned long PICCO_WAKE_HOLD_MS = 80;
-  constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 500;
-  constexpr unsigned long PICCO_TAP_DEBOUNCE_MS = 20;
   bool eegoWakeHeld = true;
   if (BoardConfig::isEegoA4() && wakeupReason == HalGPIO::WakeupReason::PowerButton) {
     while (millis() < EEGO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
     eegoWakeHeld = gpio.isPowerButtonPhysicallyPressed();
-  }
-  bool piccoWakeHeld = true;
-  if (BoardConfig::isPicco() && wakeupReason == HalGPIO::WakeupReason::PowerButton && !gpio.isUsbConnected()) {
-    // Accept either a deliberate hold (still pressed after ~200 ms boot + 80 ms)
-    // OR a double-tap (Tap #1 released, Tap #2 pressed within 500 ms).
-    while (millis() < PICCO_WAKE_HOLD_MS && gpio.isPowerButtonPhysicallyPressed()) delay(5);
-    if (gpio.isPowerButtonPhysicallyPressed()) {
-      piccoWakeHeld = true;
-    } else {
-      piccoWakeHeld = false;
-      delay(PICCO_TAP_DEBOUNCE_MS);
-      const unsigned long tapWindowStart = millis();
-      while ((millis() - tapWindowStart) < PICCO_DOUBLE_TAP_WINDOW_MS) {
-        if (gpio.isPowerButtonPhysicallyPressed()) {
-          delay(PICCO_TAP_DEBOUNCE_MS);
-          if (gpio.isPowerButtonPhysicallyPressed()) {
-            piccoWakeHeld = true;
-            break;
-          }
-        }
-        delay(5);
-      }
-    }
   }
 
   // X4 Pro and X4 Classic both map BTN_UP to GPIO0 — an ESP32-S3 boot strap — so
@@ -831,7 +850,7 @@ void setup() {
       // device; otherwise the button must still be held (ghost-wake debounce).
       // Picco: plugging in USB pulses the wake line; power on, as stock does.
       if (BoardConfig::isPicco() && !piccoWakeHeld) {
-        LOG_DBG("MAIN", "Picco power-button wake released before %lu ms, sleeping", PICCO_WAKE_HOLD_MS);
+        LOG_DBG("MAIN", "Picco power-button wake: no double-click or hold, sleeping");
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
       }
