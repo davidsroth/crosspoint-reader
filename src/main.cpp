@@ -88,6 +88,7 @@ FontDecompressor fontDecompressor;
 SdCardFontSystem sdFontSystem;
 FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts(), renderer.getTtfFonts());
 static unsigned long allowSleepAt = 0;
+static unsigned long lastActivityTime = 0;
 
 // Debug hook: CMD:WIFI:<ssid>:<password> over serial joins WiFi and starts
 // the web server directly, bypassing on-device button navigation. Useful for
@@ -620,7 +621,32 @@ void enterDeepSleep(bool fromTimeout = false) {
   }
 
 #if FREEINK_DEVICE_PICCO
+  // Drop EPD charge-pump rails before USB light sleep so the panel stays dark
+  // and safe while charging.
+  display.powerOffBetweenFrames();
   const bool wakeOnHeldButton = holdSleepWhileUsbPowered();
+  if (wakeOnHeldButton) {
+    // Instant in-place USB-C resume: RAM, SDMMC, touch, and panel init are all
+    // still alive — skip the deep-sleep reboot cycle (~240 ms wake!).
+    while (gpio.isPowerButtonPhysicallyPressed()) delay(5);
+    deepSleepInProgress = false;
+    allowSleepAt = millis() + 2000;
+    lastActivityTime = millis();
+    mappedInputManager.resetPowerButtonInput();
+    APP_STATE.showBootScreen = true;
+    APP_STATE.saveToFile();
+    if (Storage.exists(SLEEP_FRAME_FILE)) Storage.remove(SLEEP_FRAME_FILE);
+    if (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0) {
+      Frontlight.setOn(true);
+    }
+    bleturner::begin(pageturner::host, SETTINGS.ble);
+    if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) {
+      activityManager.goToReader(APP_STATE.openEpubPath, true);
+    } else {
+      activityManager.goHome();
+    }
+    return;
+  }
 #else
   const bool wakeOnHeldButton = false;
 #endif
@@ -632,6 +658,8 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
 }
+
+static bool s_piccoDisplayBegunEarly = false;
 
 void setupDisplayAndFonts(bool seamless = false) {
 #if !FREEINK_MCU_C3
@@ -647,7 +675,10 @@ void setupDisplayAndFonts(bool seamless = false) {
   }
 #endif
 
-  display.begin(seamless);
+  if (!s_piccoDisplayBegunEarly) {
+    display.begin(seamless);
+  }
+  s_piccoDisplayBegunEarly = false;
   renderer.begin();
   activityManager.begin();
   LOG_DBG("MAIN", "Display initialized");
@@ -793,6 +824,15 @@ void setup() {
   halTiltSensor.setAutoRotateEnabled(true);
 #endif
   halClock.begin();
+
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  // Start SSD2677 reset + init + async CMD_POWER_ON (~91 ms charge-pump ramp)
+  // BEFORE Storage.begin() so the ramp finishes for free during SDMMC mount!
+  if (piccoWakeHeld) {
+    display.begin(true);
+    s_piccoDisplayBegunEarly = true;
+  }
+#endif
 
 #if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
   LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
@@ -1262,7 +1302,7 @@ void loop() {
   }
 
   // Check for any user activity (button press or release) or active background work
-  static unsigned long lastActivityTime = millis();
+  if (lastActivityTime == 0) lastActivityTime = millis();
   const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
                          halTiltSensor.hadActivity() || remoteActed;
   if (userInput) lastInputTime = millis();
