@@ -33,6 +33,8 @@ constexpr PromptPreset kPresets[] = {
     {"Explain passage", "Explain this passage clearly in context."},
     {"Context & references", "Explain any historical, literary, or conceptual references here."},
     {"Why it matters", "What is the significance of this passage to the book's argument or story?"},
+    {"Critique / counterarguments", "What are the strongest criticisms or counterarguments to this idea?"},
+    {"Summarize section", "Briefly summarize the section or chapter surrounding this passage."},
     {"Ask a question...", nullptr},
 };
 constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
@@ -312,24 +314,32 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
   serializeJson(reqDoc, payload);
 
   const std::string endpoint = baseUrl + "/v1/ask?format=json";
+  LOG_INF("LIB", "POST %s (%zu B payload)", endpoint.c_str(), payload.size());
   freeink::SecureHttpClient http;
   http.setInsecure();
-  http.setTimeout(60000);
+  http.setReuse(false);
+  http.setTimeout(35000);
   http.setUserAgent("CrossPoint-Picco");
 
   if (!http.begin(endpoint.c_str())) {
-    errorText = "Failed to initialize HTTPS request.";
-    phase = Phase::Error;
-    requestUpdate();
+    LOG_ERR("LIB", "http.begin failed for %s", endpoint.c_str());
+    {
+      RenderLock lock;
+      errorText = "Failed to initialize HTTPS request.";
+      phase = Phase::Error;
+    }
+    requestUpdateAndWait();
     return;
   }
   http.addHeader("Authorization", "Bearer " + token);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept", "application/json");
 
+  const unsigned long t0 = millis();
   const int code = http.POST(payload);
   const std::string body = http.getString();
   http.end();
+  LOG_INF("LIB", "HTTP %d in %lu ms (%zu B body)", code, millis() - t0, body.size());
 
   if (code != 200) {
     JsonDocument errDoc;
@@ -343,33 +353,47 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
     } else {
       std::snprintf(buf, sizeof(buf), "Request failed (HTTP %d). Check server/network.", code);
     }
-    errorText = buf;
-    phase = Phase::Error;
-    requestUpdate();
+    {
+      RenderLock lock;
+      errorText = buf;
+      phase = Phase::Error;
+    }
+    requestUpdateAndWait();
     return;
   }
 
   JsonDocument respDoc;
   if (deserializeJson(respDoc, body) != DeserializationError::Ok) {
-    errorText = "Invalid JSON response from Librarian.";
-    phase = Phase::Error;
-    requestUpdate();
+    LOG_ERR("LIB", "JSON parse failed: %.120s", body.c_str());
+    {
+      RenderLock lock;
+      errorText = "Invalid JSON response from Librarian.";
+      phase = Phase::Error;
+    }
+    requestUpdateAndWait();
     return;
   }
   const char* text = respDoc["text"] | "";
   if (text[0] == '\0') {
-    errorText = "Librarian returned an empty response.";
-    phase = Phase::Error;
-    requestUpdate();
+    {
+      RenderLock lock;
+      errorText = "Librarian returned an empty response.";
+      phase = Phase::Error;
+    }
+    requestUpdateAndWait();
     return;
   }
 
-  turns.push_back({question, text});
-  answerText = cleanMarkdown(text);
-  repaginateAnswer();
-  currentPage = 0;
-  phase = Phase::ShowingAnswer;
-  requestUpdate();
+  {
+    RenderLock lock;
+    turns.push_back({question, text});
+    answerText = cleanMarkdown(text);
+    repaginateAnswer();
+    currentPage = 0;
+    phase = Phase::ShowingAnswer;
+  }
+  LOG_INF("LIB", "Answer ready: %zu chars, %zu pages", answerText.size(), answerPages.size());
+  requestUpdateAndWait();
 }
 
 void LibrarianAskActivity::repaginateAnswer() {
@@ -464,8 +488,8 @@ void LibrarianAskActivity::loop() {
       const int screenW = renderer.getScreenWidth();
       const int screenH = renderer.getScreenHeight();
       const int cardW = std::min(420, screenW - 36);
-      const int rowH = 62;
-      const int cardH = 128 + kPresetCount * rowH + 64;
+      const int rowH = 56;
+      const int cardH = 122 + kPresetCount * rowH + 58;
       const int cardX = (screenW - cardW) / 2;
       const int cardY = (screenH - cardH) / 2;
       if (tx < cardX || tx > cardX + cardW || ty < cardY || ty > cardY + cardH) {
@@ -566,8 +590,8 @@ void LibrarianAskActivity::renderPromptPicker() {
   const int screenW = renderer.getScreenWidth();
   const int screenH = renderer.getScreenHeight();
   const int cardW = std::min(420, screenW - 36);
-  const int rowH = 62;
-  const int cardH = 128 + kPresetCount * rowH + 64;
+  const int rowH = 56;
+  const int cardH = 122 + kPresetCount * rowH + 58;
   const int cardX = (screenW - cardW) / 2;
   const int cardY = (screenH - cardH) / 2;
 

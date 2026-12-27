@@ -19,8 +19,8 @@ namespace fui = freeink::ui;
 namespace {
 
 constexpr fui::ActionId ACTION_KEY = 1;
-constexpr int KEYBOARD_MIN_GAP = 6;
-constexpr int KEYBOARD_PANEL_PADDING = 4;
+constexpr int KEYBOARD_MIN_GAP = 3;
+constexpr int KEYBOARD_PANEL_PADDING = 2;
 constexpr int BUTTON_KEY_HEIGHT = 42;
 constexpr int BUTTON_KEYBOARD_HINT_GAP = 4;
 
@@ -589,9 +589,10 @@ void KeyboardEntryActivity::loop() {
       }
       return;
     }
-    if (result.activeChanged) {
-      requestUpdate();
-    }
+    // Skip repainting on touch-down (`result.activeChanged`) for touch typing:
+    // flashing the full e-ink panel on both finger-down AND finger-up doubles
+    // per-keystroke latency and drops fast consecutive taps; haptic feedback
+    // already confirms key activation on release.
     if (pressedDown || tapped) {
       return;
     }
