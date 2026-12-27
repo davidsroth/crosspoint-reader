@@ -24,6 +24,40 @@ namespace {
 constexpr fui::ActionId ACTION_ROW = 1;
 constexpr fui::ActionId ACTION_SCAN = 2;
 constexpr fui::ActionId ACTION_PROMPT = 3;
+
+// Normalize curly apostrophe (U+2019, used by iOS Personal Hotspot names like
+// "David’s iPhone") to ASCII "'" so saved credentials always match scanned APs.
+std::string normalizeSsidQuotes(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (i + 2 < s.size() && static_cast<uint8_t>(s[i]) == 0xE2 && static_cast<uint8_t>(s[i + 1]) == 0x80 &&
+        (static_cast<uint8_t>(s[i + 2]) == 0x98 || static_cast<uint8_t>(s[i + 2]) == 0x99)) {
+      out.push_back('\'');
+      i += 2;
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+std::optional<WifiCredential> findSavedCredentialFuzzy(const std::string& ssid) {
+  if (auto exact = WIFI_STORE.findCredential(ssid)) return exact;
+  const std::string normTarget = normalizeSsidQuotes(ssid);
+  const size_t n = WIFI_STORE.getCredentialCount();
+  for (size_t i = 0; i < n; ++i) {
+    if (auto cred = WIFI_STORE.getCredentialAt(i)) {
+      if (normalizeSsidQuotes(cred->ssid) == normTarget) {
+        // Return with the actually-broadcast SSID so WiFi.begin() matches byte-for-byte.
+        WifiCredential matched = *cred;
+        matched.ssid = ssid;
+        return matched;
+      }
+    }
+  }
+  return std::nullopt;
+}
 }  // namespace
 
 WifiSelectionActivity::WifiSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -240,7 +274,7 @@ void WifiSelectionActivity::processWifiScanResults() {
       network.ssid = ssid;
       network.rssi = rssi;
       network.isEncrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
-      network.hasSavedPassword = WIFI_STORE.hasSavedCredential(network.ssid);
+      network.hasSavedPassword = findSavedCredentialFuzzy(network.ssid).has_value();
       networks.push_back(std::move(network));
     } else if (rssi > it->rssi) {
       it->rssi = rssi;
@@ -255,6 +289,27 @@ void WifiSelectionActivity::processWifiScanResults() {
     }
     return a.rssi > b.rssi;
   });
+
+  // Also surface saved networks that weren't in the scan (e.g., an iPhone Personal
+  // Hotspot that just woke up or wasn't beaconing yet) right after visible saved
+  // APs so the user can connect in one tap without retyping or spamming Rescan.
+  const size_t savedCount = WIFI_STORE.getCredentialCount();
+  for (size_t i = 0; i < savedCount; ++i) {
+    const auto cred = WIFI_STORE.getCredentialAt(i);
+    if (!cred || cred->ssid.empty()) continue;
+    const std::string norm = normalizeSsidQuotes(cred->ssid);
+    const bool alreadyVisible = std::any_of(networks.begin(), networks.end(), [&norm](const WifiNetworkInfo& net) {
+      return normalizeSsidQuotes(net.ssid) == norm;
+    });
+    if (!alreadyVisible) {
+      WifiNetworkInfo savedEntry;
+      savedEntry.ssid = cred->ssid;
+      savedEntry.rssi = -120;  // marker: saved, not currently in scan
+      savedEntry.isEncrypted = !cred->password.empty();
+      savedEntry.hasSavedPassword = true;
+      networks.push_back(std::move(savedEntry));
+    }
+  }
 
   realNetworkCount = networks.size();
   appendHiddenNetworkEntry();
@@ -294,8 +349,12 @@ void WifiSelectionActivity::rebuildNetworkRowItems() {
   for (size_t i = 0; i < networks.size(); i++) {
     const auto& network = networks[i];
     if (!network.isHiddenPlaceholder) {
-      networkStatuses[i] = std::string(network.hasSavedPassword ? "+ " : "") + (network.isEncrypted ? "* " : "") +
-                           getSignalStrengthIndicator(network.rssi);
+      if (network.rssi <= -120 && network.hasSavedPassword) {
+        networkStatuses[i] = "+ Saved";
+      } else {
+        networkStatuses[i] = std::string(network.hasSavedPassword ? "+ " : "") + (network.isEncrypted ? "* " : "") +
+                             getSignalStrengthIndicator(network.rssi);
+      }
     }
     fui::ListItem item;
     item.label = network.isHiddenPlaceholder ? tr(STR_ADD_HIDDEN_NETWORK) : network.ssid.c_str();
@@ -414,8 +473,17 @@ bool WifiSelectionActivity::tryNextSavedNetworkFromScan() {
     if (!network.hasSavedPassword || hasAttemptedAutoSsid(network.ssid)) {
       continue;
     }
+    // Only auto-try unseen saved networks if they look like a personal hotspot
+    // (iPhone/Hotspot) — avoids wasting 10s probing unreachable home routers away from home.
+    if (network.rssi <= -120) {
+      std::string lower = network.ssid;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+      if (lower.find("iphone") == std::string::npos && lower.find("hotspot") == std::string::npos) {
+        continue;
+      }
+    }
 
-    const auto cred = WIFI_STORE.findCredential(network.ssid);
+    const auto cred = findSavedCredentialFuzzy(network.ssid);
     if (cred && tryAutoConnectCredential(*cred)) {
       return true;
     }
@@ -474,6 +542,10 @@ void WifiSelectionActivity::attemptConnection() {
   // BSSID instead of the first match found by the framework's default fast scan.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  // Disable modem sleep & use WPA2 minimum so iPhone Personal Hotspot
+  // (WPA2/WPA3-Transition) associates cleanly without 4-way handshake timeouts.
+  WiFi.setSleep(false);
+  WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
 
   // Set hostname so routers show "CrossPoint-Reader-AABBCCDDEEFF" instead of "esp32-XXXXXXXXXXXX"
   uint8_t mac[6] = {};

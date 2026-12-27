@@ -116,16 +116,77 @@ bool LibrarianAskActivity::ensureWifiConnected() {
   const size_t count = WIFI_STORE.getCredentialCount();
   if (count == 0) return false;
 
+  auto normQuotes = [](const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (i + 2 < s.size() && static_cast<uint8_t>(s[i]) == 0xE2 && static_cast<uint8_t>(s[i + 1]) == 0x80 &&
+          (static_cast<uint8_t>(s[i + 2]) == 0x98 || static_cast<uint8_t>(s[i + 2]) == 0x99)) {
+        out.push_back('\'');
+        i += 2;
+      } else {
+        out.push_back(s[i]);
+      }
+    }
+    return out;
+  };
+
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  for (size_t i = 0; i < count; ++i) {
-    const auto credOpt = WIFI_STORE.getCredentialAt(i);
-    if (!credOpt || credOpt->ssid.empty()) continue;
-    const auto& cred = *credOpt;
-    LOG_INF("LIB", "Joining saved Wi-Fi: %s", cred.ssid.c_str());
+  WiFi.setSleep(false);
+  WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.disconnect(false);
+  delay(80);
+
+  // Fast scan first (~1.2 s) so we jump straight to the strongest saved network
+  // actually in range (home Wi-Fi at home, iPhone hotspot when away!).
+  struct Candidate {
+    std::string ssid;
+    std::string password;
+    int32_t rssi;
+  };
+  std::vector<Candidate> candidates;
+  const int16_t found = WiFi.scanNetworks(false, false);
+  for (int16_t i = 0; i < found; ++i) {
+    const std::string apSsid = WiFi.SSID(i).c_str();
+    if (apSsid.empty()) continue;
+    const std::string normAp = normQuotes(apSsid);
+    for (size_t c = 0; c < count; ++c) {
+      const auto cred = WIFI_STORE.getCredentialAt(c);
+      if (!cred || cred->ssid.empty()) continue;
+      if (normQuotes(cred->ssid) == normAp) {
+        candidates.push_back({apSsid, cred->password, WiFi.RSSI(i)});
+        break;
+      }
+    }
+  }
+  WiFi.scanDelete();
+
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) { return a.rssi > b.rssi; });
+
+  // If no saved AP showed up in the quick scan, still try a direct probe for any
+  // saved iPhone/Hotspot credential (directed probe can catch a waking hotspot).
+  if (candidates.empty()) {
+    for (size_t c = 0; c < count; ++c) {
+      const auto cred = WIFI_STORE.getCredentialAt(c);
+      if (!cred || cred->ssid.empty()) continue;
+      std::string lower = cred->ssid;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return std::tolower(ch); });
+      if (lower.find("iphone") != std::string::npos || lower.find("hotspot") != std::string::npos) {
+        candidates.push_back({cred->ssid, cred->password, -120});
+      }
+    }
+  }
+
+  for (const auto& cand : candidates) {
+    LOG_INF("LIB", "Joining saved Wi-Fi: %s (rssi=%d)", cand.ssid.c_str(), static_cast<int>(cand.rssi));
     WiFi.disconnect(false);
-    WiFi.begin(cred.ssid.c_str(), cred.password.c_str());
+    WiFi.begin(cand.ssid.c_str(), cand.password.c_str());
     const unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 6500) {
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 7500) {
       delay(100);
     }
     if (WiFi.status() == WL_CONNECTED) {
