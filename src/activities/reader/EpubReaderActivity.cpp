@@ -42,6 +42,7 @@
 #include "EpubReaderUtils.h"
 #include "KOReaderCredentialStore.h"
 #include "KOReaderSyncActivity.h"
+#include "LibrarianAskActivity.h"
 #include "MappedInputManager.h"
 #include "ProgressMapper.h"
 #include "QrDisplayActivity.h"
@@ -648,6 +649,59 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
       showBookmarkMessage = true;
       bookmarkMessageTime = millis();
       requestUpdate();
+      return;
+    }
+    if (clipping.action == ClippingResult::Action::AskAi) {
+      auto extractPageText = [](const Page* p) -> std::string {
+        if (!p) return {};
+        std::string out;
+        for (const auto& element : p->elements) {
+          if (element->getTag() != TAG_PageLine) continue;
+          const auto& line = static_cast<const PageLine&>(*element);
+          const auto& block = line.getBlock();
+          if (!block || !block->valid()) continue;
+          for (uint16_t i = 0; i < block->wordCount(); ++i) {
+            const char* w = block->wordText(i);
+            if (!w || !*w) continue;
+            if (!out.empty()) out.push_back(' ');
+            out.append(w);
+          }
+        }
+        return out;
+      };
+
+      std::string chapter = chapterTitle;
+      if (section && currentSpineIndex == spineIndex) {
+        const int selectedTocIndex = section->getTocIndexForPage(startPage);
+        if (selectedTocIndex >= 0) chapter = epub->getTocItem(selectedTocIndex).title;
+      }
+
+      LibrarianAskContext askCtx;
+      askCtx.bookTitle = std::move(bookTitle);
+      askCtx.bookAuthor = std::move(author);
+      askCtx.chapterTitle = std::move(chapter);
+      askCtx.selection = clipping.text;
+      if (section && epub) {
+        const float sectionProgress =
+            section->pageCount > 0 ? static_cast<float>(startPage) / static_cast<float>(section->pageCount) : 0.0f;
+        askCtx.progress = epub->calculateProgress(spineIndex, sectionProgress);
+        if (startPage > 0) {
+          auto prevP = section->loadPage(startPage - 1);
+          askCtx.contextBefore = extractPageText(prevP.get());
+        }
+        if (endPage + 1 < section->pageCount) {
+          auto nextP = section->loadPage(endPage + 1);
+          askCtx.contextAfter = extractPageText(nextP.get());
+        }
+      }
+
+      auto ask = makeUniqueNoThrow<LibrarianAskActivity>(renderer, mappedInput, std::move(askCtx));
+      if (!ask) {
+        LOG_ERR("LIB", "OOM: LibrarianAskActivity");
+        requestUpdate();
+        return;
+      }
+      startActivityForResult(std::move(ask), [this](const ActivityResult&) { requestUpdate(); });
       return;
     }
     if (clipping.action == ClippingResult::Action::Lookup) {
