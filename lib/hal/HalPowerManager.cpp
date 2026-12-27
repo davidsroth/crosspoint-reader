@@ -43,6 +43,14 @@ void HalPowerManager::begin() {
   // Board charger setup (Picco SGM41562: stock charge voltage and limits); a
   // no-op on boards without a configurable charger.
   if (BatteryMonitor::configureCharger()) LOG_INF("PWR", "Charger configured");
+#if FREEINK_DEVICE_PICCO
+  {
+    const BatteryMonitor bat;
+    const auto st = bat.readStatus();
+    LOG_INF("BAT", "mv=%u pct=%u%% chg=%d done=%d usb=%d stat=0x%02X", st.millivolts, st.percentage, st.charging ? 1 : 0,
+            st.chargeComplete ? 1 : 0, st.externalPower ? 1 : 0, st.chargerStatus);
+  }
+#endif
   normalFreq = getCpuFrequencyMhz();
   modeMutex = xSemaphoreCreateMutex();
   assert(modeMutex != nullptr);
@@ -208,13 +216,13 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
         M_BE(L_STATE_IDLE, 0),
         M_BE(L_STATE_TAP1, 1),
 
-        // STATE == 2: WAIT_TAP2 (listen up to 650 ms for Tap #2)
+        // STATE == 2: WAIT_TAP2 (listen up to ~650 ms at 15 ms/tick for Tap #2)
         I_MOVR(R0, R2),
         M_BE(L_DO_WAKE, 0),  // pressed -> double-click confirmed!
         I_LD(R0, R3, ULP_VAR_CNT),
         I_ADDI(R0, R0, 1),
         I_ST(R0, R3, ULP_VAR_CNT),
-        M_BG(L_RESET_IDLE, 65),  // > 650 ms -> timeout back to IDLE
+        M_BG(L_RESET_IDLE, 43),  // > 645 ms -> timeout back to IDLE
         I_HALT(),
 
         // STATE == 0: IDLE
@@ -234,7 +242,7 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
         I_LD(R0, R3, ULP_VAR_CNT),
         I_ADDI(R0, R0, 1),
         I_ST(R0, R3, ULP_VAR_CNT),
-        M_BG(L_DO_WAKE, 24),  // held >= 250 ms -> deliberate hold wake!
+        M_BG(L_DO_WAKE, 16),  // held >= 255 ms -> deliberate hold wake!
         I_HALT(),
 
         // Tap #1 released -> WAIT_TAP2
@@ -277,7 +285,7 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
     RTC_SLOW_MEM[ULP_VAR_STATE] = 0;
     RTC_SLOW_MEM[ULP_VAR_CNT] = 0;
     size_t progSize = sizeof(prog) / sizeof(ulp_insn_t);
-    if (ulp_process_macros_and_load(0, prog, &progSize) == ESP_OK && ulp_set_wakeup_period(0, 10000) == ESP_OK &&
+    if (ulp_process_macros_and_load(0, prog, &progSize) == ESP_OK && ulp_set_wakeup_period(0, 15000) == ESP_OK &&
         ulp_run(0) == ESP_OK && esp_sleep_enable_ulp_wakeup() == ESP_OK) {
       freeink::PowerManager::deepSleep();
     }
@@ -385,6 +393,51 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
     delay(3);
   }
 }
+
+void HalPowerManager::lightSleepIdle(HalGPIO& gpio, const uint32_t maxMs) const {
+  if (gpio.isUsbConnected() || WiFi.getMode() != WIFI_MODE_NULL) return;
+  if (gpio.rawInputActive()) return;
+
+  // Arm GPIO wakeup on every Picco active-low user input (touch INT, side keys,
+  // power button) plus the opposite level of the slide switch so ANY interaction
+  // wakes the ESP32-S3 from ~1-2 mA light sleep in <1 ms!
+  const int8_t activeLowPins[] = {
+      BoardConfig::ACTIVE.touch.irq,
+      BoardConfig::ACTIVE.input.up,
+      BoardConfig::ACTIVE.input.down,
+      BoardConfig::ACTIVE.input.power,
+  };
+  for (const int8_t p : activeLowPins) {
+    if (p < 0) continue;
+    if (digitalRead(p) == LOW) return;  // already asserted — don't sleep
+  }
+  for (const int8_t p : activeLowPins) {
+    if (p >= 0) gpio_wakeup_enable(static_cast<gpio_num_t>(p), GPIO_INTR_LOW_LEVEL);
+  }
+  const int8_t sw = BoardConfig::ACTIVE.input.toggleSwitch;
+  if (sw >= 0) {
+    const bool swLow = digitalRead(sw) == LOW;
+    gpio_wakeup_enable(static_cast<gpio_num_t>(sw), swLow ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+  }
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(maxMs) * 1000ULL);
+  esp_light_sleep_start();
+
+  // Cleanly disarm level wakeup interrupts so pinMode()/digitalRead() never storms.
+  for (const int8_t p : activeLowPins) {
+    if (p >= 0) {
+      gpio_wakeup_disable(static_cast<gpio_num_t>(p));
+      gpio_set_intr_type(static_cast<gpio_num_t>(p), GPIO_INTR_DISABLE);
+    }
+  }
+  if (sw >= 0) {
+    gpio_wakeup_disable(static_cast<gpio_num_t>(sw));
+    gpio_set_intr_type(static_cast<gpio_num_t>(sw), GPIO_INTR_DISABLE);
+  }
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+}
 #endif
 
 bool HalPowerManager::readBatteryPercentage(uint16_t& percent) const {
@@ -409,13 +462,14 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
     return _batteryCachedPercent;
   }
 
-  // smooth the battery %.
-  if (_batteryCachedPercent == 0) {
-    _batteryCachedPercent = 10 * battery.readPercentage();
+  // smooth the battery % (with +5 rounding so 100% never asymptotes at 99%).
+  const int fresh = static_cast<int>(battery.readPercentage());
+  if (_batteryCachedPercent == 0 || fresh >= 100) {
+    _batteryCachedPercent = 10 * fresh;
   } else {
-    _batteryCachedPercent = (_batteryCachedPercent * 9 + battery.readPercentage() * 10) / 10;
+    _batteryCachedPercent = (_batteryCachedPercent * 9 + fresh * 10 + 5) / 10;
   }
-  return _batteryCachedPercent / 10;
+  return static_cast<uint16_t>(std::min(100, _batteryCachedPercent / 10));
 }
 
 HalPowerManager::Lock::Lock() {

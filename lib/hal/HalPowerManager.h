@@ -30,7 +30,7 @@ class HalPowerManager {
 #else
   static constexpr int LOW_POWER_FREQ = 10;  // MHz
 #endif
-  static constexpr unsigned long IDLE_POWER_SAVING_MS = 3000;  // ms
+  static constexpr unsigned long IDLE_POWER_SAVING_MS = 800;   // ms (drop to 80 MHz quickly between page turns)
   static constexpr unsigned long BATTERY_POLL_MS = 1500;       // ms
 
   void begin();
@@ -46,11 +46,12 @@ class HalPowerManager {
   void startDeepSleep(HalGPIO& gpio, bool wakeOnHeldButton = false) const;
 
 #if FREEINK_DEVICE_PICCO
-  // While USB powers the device, light-sleep instead of deep sleep (deep sleep
-  // cannot observe the charger), calling onStatus whenever the charging state
-  // or percentage changes. Returns true when the power button ended the hold,
-  // false when USB went away or was never present.
+  // While USB powers the device, hold in low-clock sleep poll.
   bool holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent)) const;
+  // Enter short ESP32-S3 light sleep (~1-2 mA vs ~35 mA active!) while reading
+  // a static page on battery; wakes in <1 ms on touch INT, any side/power key,
+  // slide switch toggle, or maxMs timer.
+  void lightSleepIdle(HalGPIO& gpio, uint32_t maxMs) const;
 #endif
 
   // Get battery percentage (range 0-100)

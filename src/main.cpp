@@ -275,6 +275,12 @@ void handleSlideSwitch() {
       if ((SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_OFF) == on) return;
       SETTINGS.touchReaderControls = on ? CrossPointSettings::TOUCH_READER_ON : CrossPointSettings::TOUCH_READER_OFF;
       break;
+    case CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK:
+      // Switch ON (down / LOW) = Rotation Locked (also puts QMI8658 IMU to 0 uA sleep!);
+      // Switch OFF (up / HIGH) = Auto-Rotate Enabled.
+      halTiltSensor.setAutoRotateEnabled(!on);
+      LOG_INF("SWITCH", "Rotation %s", on ? "LOCKED" : "AUTO");
+      return;
     default:
       // Also compare the saved state: setup() lit the light from the switch
       // without updating it.
@@ -867,7 +873,7 @@ void setup() {
 
   halTiltSensor.begin();
 #if FREEINK_DEVICE_PICCO
-  halTiltSensor.setAutoRotateEnabled(true);
+  halTiltSensor.setAutoRotateEnabled(!gpio.isToggleSwitchOn());
 #endif
   halClock.begin();
 
@@ -915,6 +921,14 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
+#if FREEINK_DEVICE_PICCO
+  // Default Picco's side slide-switch to Rotation Lock (migrating legacy
+  // Frontlight default; Night Mode / Touch Controls overrides stay untouched).
+  if (SETTINGS.slideSwitchAction == CrossPointSettings::SLIDE_SWITCH_FRONTLIGHT) {
+    SETTINGS.slideSwitchAction = CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK;
+    SETTINGS.saveToFile();
+  }
+#endif
   if (SETTINGS.dictionaryName[0] == '\0') {
     std::vector<DictionaryEntry> dicts;
     DictionaryRegistry::discover(dicts);
@@ -1544,12 +1558,13 @@ void loop() {
   activityManager.loop();
   const unsigned long activityDuration = millis() - activityStartTime;
 
-  // Power down warm EPD charge-pump rails once idle for 3 s (keeps rapid page
-  // turns and UI taps ~240 ms faster while protecting the panel between reads).
+  // Power down warm EPD charge-pump rails once idle for 1.8 s (keeps rapid page
+  // turns ~240 ms faster while protecting the panel and saving battery).
+  static unsigned long lastPoweredOffForActivity = 0;
+  constexpr unsigned long kPanelIdlePowerOffMs = 1800;
+  const bool epdRailsPoweredOff = (lastActivityTime == lastPoweredOffForActivity);
   {
-    static unsigned long lastPoweredOffForActivity = 0;
-    constexpr unsigned long kPanelIdlePowerOffMs = 3000;
-    if (lastActivityTime != lastPoweredOffForActivity && (millis() - lastActivityTime) >= kPanelIdlePowerOffMs) {
+    if (!epdRailsPoweredOff && (millis() - lastActivityTime) >= kPanelIdlePowerOffMs) {
       lastPoweredOffForActivity = lastActivityTime;
       display.powerOffBetweenFrames();
     }
@@ -1585,15 +1600,22 @@ void loop() {
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
   } else {
     if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS && !pageturner::holdsCpu.load()) {
-      // If we've been inactive for a while, increase the delay to save power
-      powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
-      // Sleep in short slices and wake the poll as soon as a button contact closes.
-      // InputManager commits a press only when two consecutive polls agree, so a
-      // press shorter than one 50 ms sleep could land in a single sample and be lost.
-      const unsigned long idleStart = millis();
-      while (millis() - idleStart < 50) {
-        delay(10);
-        if (gpio.rawInputActive()) break;
+      // If we've been inactive for a while, lower CPU frequency and — on Picco
+      // battery reading once EPD rails are off — enter true ESP32-S3 light sleep
+      // (~1-2 mA vs ~35 mA!) woken in <1 ms by touch INT, any key, or switch!
+      powerManager.setPowerSaving(true);
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+      if (epdRailsPoweredOff && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
+          !activityManager.preventAutoSleep() && (millis() - lastActivityTime) >= 2000) {
+        powerManager.lightSleepIdle(gpio, 450);
+      } else
+#endif
+      {
+        const unsigned long idleStart = millis();
+        while (millis() - idleStart < 50) {
+          delay(10);
+          if (gpio.rawInputActive()) break;
+        }
       }
     } else {
       // Short delay to prevent tight loop while still being responsive

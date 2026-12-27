@@ -48,7 +48,7 @@ class HalTiltSensor {
   static constexpr float NEUTRAL_RATE_DPS = 50.0f;               // Must stop moving below this rate before next trigger
   static constexpr unsigned long COOLDOWN_MS = 600;              // Minimum ms between triggers
   static constexpr unsigned long POLL_INTERVAL_MS = 50;          // 20 Hz gyro polling
-  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 100;      // 10 Hz filtered gravity polling
+  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 250;      // 4 Hz filtered gravity polling (low I2C/IMU power)
   static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 750;      // Must hold new steady orientation before rotating
   static constexpr unsigned long WAKE_STABILIZE_MS = 300;        // Ignore readings after wake
 

@@ -434,8 +434,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     SLIDE_SWITCH_FRONTLIGHT = 0,
     SLIDE_SWITCH_NIGHT_MODE = 1,
     SLIDE_SWITCH_TOUCH_CONTROLS = 2,
+    SLIDE_SWITCH_ROTATION_LOCK = 3,
   };
+#if FREEINK_DEVICE_PICCO
+  uint8_t slideSwitchAction = SLIDE_SWITCH_ROTATION_LOCK;
+#else
   uint8_t slideSwitchAction = SLIDE_SWITCH_FRONTLIGHT;
+#endif
   // Language setting (Language enum index, default 0 = EN)
   uint8_t language = 0;
   // Keyboard layouts the user can reach, using keyboard_layouts::ALL table bits.
