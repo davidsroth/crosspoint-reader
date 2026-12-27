@@ -87,6 +87,9 @@ class LibrarianAskActivity final : public Activity {
   std::string pendingNestedAsk;
   int currentPage = 0;
   bool wifiWasOffOnEntry = false;
+  bool prewarmStarted = false;
+  unsigned long prewarmStartedAt = 0;
+  std::string prewarmSsid;
   bool pendingFetch = false;
   int fontId = 0;
 };

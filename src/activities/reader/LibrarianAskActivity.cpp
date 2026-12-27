@@ -151,9 +151,38 @@ void LibrarianAskActivity::onEnter() {
   Activity::onEnter();
   fontId = SETTINGS.getReaderFontId();
   wifiWasOffOnEntry = (WiFi.getMode() == WIFI_MODE_NULL);
+  prewarmStarted = false;
+  prewarmStartedAt = 0;
+  prewarmSsid.clear();
   phase = Phase::PickPrompt;
   selectedPrompt = 0;
   requestUpdate();
+
+#ifndef SIMULATOR
+  // Speculative non-blocking Wi-Fi pre-warm: start associating to the last-known
+  // AP in the background while the user picks a preset or types their question.
+  // Eliminates the 3-5 s Wi-Fi join wait on submit!
+  if (WiFi.status() != WL_CONNECTED) {
+    WIFI_STORE.loadFromFile();
+    std::string targetSsid = WIFI_STORE.getLastConnectedSsid();
+    std::optional<WifiCredential> cred;
+    if (!targetSsid.empty()) cred = WIFI_STORE.findCredential(targetSsid);
+    if (!cred && WIFI_STORE.getCredentialCount() > 0) cred = WIFI_STORE.getCredentialAt(0);
+    if (cred && !cred->ssid.empty()) {
+      WiFi.persistent(false);
+      WiFi.mode(WIFI_STA);
+      WiFi.setSleep(false);
+      WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
+      WiFi.setScanMethod(WIFI_FAST_SCAN);
+      WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+      WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
+      prewarmStarted = true;
+      prewarmStartedAt = millis();
+      prewarmSsid = cred->ssid;
+      LOG_INF("LIB", "Pre-warming Wi-Fi in background: %s", prewarmSsid.c_str());
+    }
+  }
+#endif
 }
 
 void LibrarianAskActivity::onExit() {
@@ -190,6 +219,30 @@ bool LibrarianAskActivity::ensureWifiConnected() {
     WiFi.setSleep(false);
     return true;
   }
+
+  // Fast-path: if onEnter() already started associating to the last-known AP,
+  // give it up to 2.5 s total to finish DHCP before falling back to a full scan!
+  if (prewarmStarted) {
+    const unsigned long deadline = std::max(millis() + 1800UL, prewarmStartedAt + 3200UL);
+    while (WiFi.status() != WL_CONNECTED && static_cast<int32_t>(millis() - deadline) < 0) {
+      gpio.update();
+      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        prewarmStarted = false;
+        return false;
+      }
+      delay(40);
+    }
+    prewarmStarted = false;
+    if (WiFi.status() == WL_CONNECTED) {
+      LOG_INF("LIB", "Wi-Fi pre-warm hit: %s (%s)", prewarmSsid.c_str(), WiFi.localIP().toString().c_str());
+      if (!prewarmSsid.empty()) WIFI_STORE.setLastConnectedSsid(prewarmSsid);
+      return true;
+    }
+    LOG_INF("LIB", "Pre-warm miss for %s; scanning saved networks", prewarmSsid.c_str());
+  }
+
   WIFI_STORE.loadFromFile();
   const size_t count = WIFI_STORE.getCredentialCount();
   if (count == 0) return false;
@@ -201,10 +254,10 @@ bool LibrarianAskActivity::ensureWifiConnected() {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.disconnect(false);
-  delay(80);
+  delay(50);
 
-  // Fast scan first (~1.2 s) and deduplicate by broadcast SSID (strongest RSSI)
-  // so multi-AP networks are never retried multiple times.
+  // Fast scan and deduplicate by broadcast SSID (strongest RSSI) so multi-AP
+  // networks are never retried multiple times.
   struct Candidate {
     std::string ssid;
     std::string password;
@@ -257,9 +310,10 @@ bool LibrarianAskActivity::ensureWifiConnected() {
         WiFi.mode(WIFI_OFF);
         return false;
       }
-      delay(80);
+      delay(50);
     }
     if (WiFi.status() == WL_CONNECTED) {
+      WIFI_STORE.setLastConnectedSsid(cand.ssid);
       LOG_INF("LIB", "Wi-Fi connected (%s)", WiFi.localIP().toString().c_str());
       return true;
     }
@@ -310,6 +364,7 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
+    // Only paint "Connecting to Wi-Fi..." if pre-warm didn't already connect.
     setLoadingState("Connecting to Wi-Fi...", false);
     requestUpdateAndWait();
     if (!ensureWifiConnected()) {
@@ -331,14 +386,25 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
                              });
       return;
     }
+    setLoadingState("Asking Librarian...", false);
+    requestUpdateAndWait();
   } else {
 #ifndef SIMULATOR
     WiFi.setSleep(false);
 #endif
+    // Already connected (via speculative pre-warm!): avoid a second redundant refresh
+    // if the screen already shows "Asking Librarian...".
+    bool needPaint = false;
+    {
+      RenderLock lock;
+      if (statusText != "Asking Librarian..." || phase != Phase::Loading) {
+        statusText = "Asking Librarian...";
+        phase = Phase::Loading;
+        needPaint = true;
+      }
+    }
+    if (needPaint) requestUpdateAndWait();
   }
-
-  setLoadingState("Asking Librarian...", false);
-  requestUpdateAndWait();
 
   // Assemble exact Librarian POST /v1/ask?format=json payload
   JsonDocument reqDoc;
