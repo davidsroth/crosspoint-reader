@@ -26,8 +26,30 @@ constexpr int BUTTON_KEYBOARD_HINT_GAP = 4;
 
 int keyboardGap(const ThemeMetrics& metrics) { return std::max(metrics.keyboardKeySpacing, KEYBOARD_MIN_GAP); }
 
-int keyboardKeysHeight(const ThemeMetrics& metrics, const int rows, const bool hasTouch) {
-  const int keyHeight = hasTouch ? metrics.keyboardKeyHeight : BUTTON_KEY_HEIGHT;
+int keyboardInputStartY(const ThemeMetrics& metrics, const int pageHeight) {
+  if (pageHeight <= 520) {
+    // Landscape (e.g. Picco 800x480): place text field snugly below header so
+    // multiple lines remain unobstructed above the touch keyboard.
+    return metrics.topPadding + metrics.headerHeight + 8;
+  }
+  return metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing + metrics.verticalSpacing * 4 +
+         metrics.keyboardVerticalOffset;
+}
+
+int effectiveKeyboardKeyHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch) {
+  if (!hasTouch) return BUTTON_KEY_HEIGHT;
+  const int inputTop = keyboardInputStartY(metrics, pageHeight);
+  // Reserve generous room above the keyboard for at least 3 visible lines of text + underline.
+  const int minTextArea = (pageHeight <= 520) ? 108 : 168;
+  const int bottomPad = 6;
+  const int maxKeysTotal = std::max(rows * 38, pageHeight - inputTop - minTextArea - bottomPad);
+  const int overhead = (rows > 1 ? (rows - 1) * keyboardGap(metrics) : 0) + KEYBOARD_PANEL_PADDING * 2;
+  const int maxPerRow = (maxKeysTotal - overhead) / std::max(1, rows);
+  return std::clamp(maxPerRow, 38, metrics.keyboardKeyHeight);
+}
+
+int keyboardKeysHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch) {
+  const int keyHeight = effectiveKeyboardKeyHeight(metrics, rows, pageHeight, hasTouch);
   return rows * keyHeight + (rows > 1 ? (rows - 1) * keyboardGap(metrics) : 0) + KEYBOARD_PANEL_PADDING * 2;
 }
 
@@ -463,8 +485,7 @@ bool KeyboardEntryActivity::cursorPositionFromPoint(const int x, const int y, si
   const Rect content = UITheme::getContentArea(renderer);
 
   const int lineHeight = renderer.getLineHeight(UI_12_FONT_ID);
-  const int inputStartY = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing +
-                          metrics.verticalSpacing * 4 + metrics.keyboardVerticalOffset;
+  const int inputStartY = keyboardInputStartY(metrics, renderer.getScreenHeight());
 
   int availableWidth = content.width;
   if (gpio.deviceIsX3()) {
@@ -541,9 +562,10 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
   const int pageHeight = renderer.getScreenHeight();
   const int rows = currentLayout().rowCount;
   const bool hasTouch = mappedInput.hasTouch();
-  const int height = keyboardKeysHeight(metrics, rows, hasTouch);
-  const int hintGap = hasTouch ? metrics.verticalSpacing - metrics.keyboardVerticalOffset : BUTTON_KEYBOARD_HINT_GAP;
-  const int y = pageHeight - metrics.buttonHintsHeight - height - hintGap;
+  const int height = keyboardKeysHeight(metrics, rows, pageHeight, hasTouch);
+  // Touch screens do not render bottom button hints; anchor the keyboard flush
+  // to the bottom edge (6 px margin) so it never encroaches on the text box.
+  const int y = hasTouch ? (pageHeight - height - 6) : (pageHeight - metrics.buttonHintsHeight - height - BUTTON_KEYBOARD_HINT_GAP);
   return fui::Rect{static_cast<int16_t>(content.x), static_cast<int16_t>(y), static_cast<int16_t>(content.width),
                    static_cast<int16_t>(hasTouch ? pageHeight - y : height)};
 }
@@ -757,8 +779,12 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, title.c_str());
 
   const int lineHeight = renderer.getLineHeight(UI_12_FONT_ID);
-  const int inputStartY = metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing +
-                          metrics.verticalSpacing * 4 + metrics.keyboardVerticalOffset;
+  const fui::Rect kbRect = keyboardRect();
+  const int inputStartY = keyboardInputStartY(metrics, renderer.getScreenHeight());
+  // Reserve space above the keyboard so long multi-line input scrolls cleanly
+  // instead of ever drawing behind the keyboard panel.
+  const int maxInputBottom = kbRect.y - metrics.verticalSpacing - 8;
+  const int maxVisibleLines = std::max(1, (maxInputBottom - inputStartY) / std::max(1, lineHeight));
   int inputHeight = 0;
 
   std::string displayText = displayTextForCurrentState();
@@ -799,14 +825,44 @@ void KeyboardEntryActivity::render(RenderLock&&) {
     if (w > cursorCharWidth) cursorCharWidth = w;
   }
 
-  int lineStartIdx = 0;
+  // Pre-wrap lines so we can scroll the visible window to keep the cursor line
+  // unobstructed above kbRect.y whenever multi-line input exceeds the box height.
+  struct WrappedLine {
+    int start;
+    int end;
+  };
+  std::vector<WrappedLine> wrappedLines;
+  int cursorLineIdx = 0;
+  {
+    int idx = 0;
+    while (true) {
+      const int end = lineBreakEnd(displayText, idx, maxLineWidth);
+      const bool isLast = (end == static_cast<int>(displayText.length()));
+      const int lineIdx = static_cast<int>(wrappedLines.size());
+      if (static_cast<int>(cursorPos) >= idx &&
+          (isLast ? static_cast<int>(cursorPos) <= end : static_cast<int>(cursorPos) < end)) {
+        cursorLineIdx = lineIdx;
+      }
+      wrappedLines.push_back({idx, end});
+      if (isLast) break;
+      idx = end;
+    }
+  }
+  const int totalLines = static_cast<int>(wrappedLines.size());
+  int firstVisibleLine = 0;
+  if (totalLines > maxVisibleLines) {
+    firstVisibleLine = std::clamp(cursorLineIdx - maxVisibleLines + 1, 0, totalLines - maxVisibleLines);
+  }
+  const int lastVisibleLine = std::min(totalLines, firstVisibleLine + maxVisibleLines);
+
   int textWidth = 0;
   int cursorPixelX = textLeft;
   int cursorLineY = inputStartY;
   bool cursorDrawn = false;
 
-  while (true) {
-    const int lineEndIdx = lineBreakEnd(displayText, lineStartIdx, maxLineWidth);
+  for (int li = firstVisibleLine; li < lastVisibleLine; ++li) {
+    const int lineStartIdx = wrappedLines[li].start;
+    const int lineEndIdx = wrappedLines[li].end;
     const std::string lineText = displayText.substr(lineStartIdx, lineEndIdx - lineStartIdx);
     textWidth = renderer.getTextAdvanceX(UI_12_FONT_ID, lineText.c_str(), EpdFontFamily::REGULAR);
     {
@@ -843,13 +899,8 @@ void KeyboardEntryActivity::render(RenderLock&&) {
       }
 
       if (isCursorLine && cursorMode && isPassword && !passwordVisible && !togglePos) {
-        // Draw text in 3 parts to avoid block cursor overflowing onto next char.
-        // displayText uses '*' for all chars; actual char may be wider than '*'.
-        // Part 1: chars before cursor position
         const std::string part1 = displayText.substr(lineStartIdx, cursorPos - lineStartIdx);
         renderer.drawText(UI_12_FONT_ID, lineStartX, inputStartY + inputHeight, part1.c_str());
-        // Part 2: skip cursor slot (block + actual char drawn later)
-        // Part 3: chars after cursor position (skip char under cursor), starting at cursorPixelX + cursorCharWidth
         const int afterStart = static_cast<int>(cursorPos + cursorCharBytes);
         const int afterEnd = lineEndIdx;
         if (afterStart < afterEnd) {
@@ -859,12 +910,9 @@ void KeyboardEntryActivity::render(RenderLock&&) {
       } else {
         renderer.drawText(UI_12_FONT_ID, lineStartX, inputStartY + inputHeight, lineText.c_str());
       }
-      if (lineEndIdx == static_cast<int>(displayText.length())) {
-        break;
+      if (li + 1 < lastVisibleLine) {
+        inputHeight += lineHeight;
       }
-
-      inputHeight += lineHeight;
-      lineStartIdx = lineEndIdx;
     }
   }
 
@@ -927,8 +975,8 @@ void KeyboardEntryActivity::render(RenderLock&&) {
     }
   }
 
-  const fui::Rect kbRect = keyboardRect();
-  const int keysHeight = keyboardKeysHeight(metrics, currentLayout().rowCount, mappedInput.hasTouch());
+  const int keysHeight =
+      keyboardKeysHeight(metrics, currentLayout().rowCount, renderer.getScreenHeight(), mappedInput.hasTouch());
   const fui::Rect keysRect{kbRect.x, static_cast<int16_t>(kbRect.y + (kbRect.height - keysHeight) / 2), kbRect.width,
                            static_cast<int16_t>(keysHeight)};
 
