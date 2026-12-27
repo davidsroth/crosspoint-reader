@@ -6,6 +6,30 @@
 
 #include <algorithm>
 
+namespace {
+// Normalize curly single quotes (U+2018 / U+2019, e.g. iOS "David’s iPhone")
+// to ASCII '\'' so saved credentials match across keyboard input, tap, forget,
+// and AP beacons.
+std::string normalizeSsidQuotes(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (i + 2 < s.size() && static_cast<uint8_t>(s[i]) == 0xE2 && static_cast<uint8_t>(s[i + 1]) == 0x80 &&
+        (static_cast<uint8_t>(s[i + 2]) == 0x98 || static_cast<uint8_t>(s[i + 2]) == 0x99)) {
+      out.push_back('\'');
+      i += 2;
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+bool ssidMatches(const std::string& a, const std::string& b) {
+  return a == b || normalizeSsidQuotes(a) == normalizeSsidQuotes(b);
+}
+}  // namespace
+
 void WifiCredentialStore::toJson(JsonDocument& doc) const {
   std::lock_guard<std::mutex> lock(credentialMutex);
   doc["lastConnectedSsid"] = lastConnectedSsid;
@@ -113,10 +137,11 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
   {
     std::lock_guard<std::mutex> lock(credentialMutex);
 
-    // Check if this SSID already exists and update it
+    // Check if this SSID already exists (exact or quote-normalized) and update it
     const auto cred = find_if(credentials.begin(), credentials.end(),
-                              [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+                              [&ssid](const WifiCredential& cred) { return ssidMatches(cred.ssid, ssid); });
     if (cred != credentials.end()) {
+      cred->ssid = ssid;
       cred->password = password;
       LOG_DBG("WCS", "Updated credentials for: %s", ssid.c_str());
     } else {
@@ -138,13 +163,14 @@ bool WifiCredentialStore::removeCredential(const std::string& ssid) {
   {
     std::lock_guard<std::mutex> lock(credentialMutex);
     const auto cred = find_if(credentials.begin(), credentials.end(),
-                              [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+                              [&ssid](const WifiCredential& cred) { return ssidMatches(cred.ssid, ssid); });
     if (cred == credentials.end()) {
       return false;  // Not found
     }
+    const std::string removedSsid = cred->ssid;
     credentials.erase(cred);
-    LOG_DBG("WCS", "Removed credentials for: %s", ssid.c_str());
-    if (ssid == lastConnectedSsid) lastConnectedSsid.clear();
+    LOG_DBG("WCS", "Removed credentials for: %s", removedSsid.c_str());
+    if (ssidMatches(removedSsid, lastConnectedSsid)) lastConnectedSsid.clear();
   }
   return saveToFile();
 }
@@ -152,11 +178,17 @@ bool WifiCredentialStore::removeCredential(const std::string& ssid) {
 std::optional<WifiCredential> WifiCredentialStore::findCredential(const std::string& ssid) const {
   std::lock_guard<std::mutex> lock(credentialMutex);
 
-  const auto cred = find_if(credentials.begin(), credentials.end(),
-                            [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+  auto cred = find_if(credentials.begin(), credentials.end(),
+                      [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+  if (cred == credentials.end()) {
+    cred = find_if(credentials.begin(), credentials.end(),
+                   [&ssid](const WifiCredential& cred) { return ssidMatches(cred.ssid, ssid); });
+  }
 
   if (cred != credentials.end()) {
-    return *cred;
+    WifiCredential matched = *cred;
+    matched.ssid = ssid;
+    return matched;
   }
 
   return std::nullopt;
@@ -192,7 +224,7 @@ std::vector<WifiCredentialSummary> WifiCredentialStore::getCredentialSummaries()
 bool WifiCredentialStore::hasSavedCredential(const std::string& ssid) const {
   std::lock_guard<std::mutex> lock(credentialMutex);
   return find_if(credentials.begin(), credentials.end(),
-                 [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; }) != credentials.end();
+                 [&ssid](const WifiCredential& cred) { return ssidMatches(cred.ssid, ssid); }) != credentials.end();
 }
 
 void WifiCredentialStore::setLastConnectedSsid(const std::string& ssid) {

@@ -130,6 +130,12 @@ bool DictionaryDefinitionActivity::enableLookup(Dictionary& dictionary, std::str
   return lookup != nullptr;
 }
 
+bool DictionaryDefinitionActivity::enableOwnedLookup(std::unique_ptr<Dictionary> ownedDictionary, std::string&& query) {
+  if (!ownedDictionary) return false;
+  ownedDict = std::move(ownedDictionary);
+  return enableLookup(*ownedDict, std::move(query));
+}
+
 void DictionaryDefinitionActivity::onEnter() {
   Activity::onEnter();
   initialLayoutFailed = !prepareDefinition(content);
@@ -575,6 +581,10 @@ void DictionaryDefinitionActivity::startSelection(const int x, const int y) {
     content.currentPage = content.selectionPage + selected.endPageOffset;
     content.selection = {selected.startPageOffset, selected.endPageOffset, selected.startWordIndex,
                          selected.endWordIndex, true};
+    if (selected.action == ClippingResult::Action::AskAi && LibrarianAskActivity::isConfigured()) {
+      pendingAskSelection = selected.text;
+      return;
+    }
     if (lookup->depth == lookup->history.size()) {
       showMessage(StrId::STR_DICT_HISTORY_FULL);
       return;
@@ -592,6 +602,25 @@ void DictionaryDefinitionActivity::startSelection(const int x, const int y) {
 void DictionaryDefinitionActivity::loop() {
   if (initialLayoutFailed) {
     if (millis() - messageTime >= MESSAGE_DURATION_MS) finish();
+    return;
+  }
+  if (!pendingAskSelection.empty()) {
+    std::string sel;
+    {
+      RenderLock lock;
+      sel = std::move(pendingAskSelection);
+      pendingAskSelection.clear();
+    }
+    LibrarianAskContext nestedCtx = askContext;
+    nestedCtx.selection = std::move(sel);
+    nestedCtx.contextBefore = "Dictionary entry for \"" + content.headword + "\":\n" + content.text;
+    nestedCtx.contextAfter.clear();
+    auto ask = makeUniqueNoThrow<LibrarianAskActivity>(renderer, mappedInput, std::move(nestedCtx));
+    if (ask) {
+      startActivityForResult(std::move(ask), [this](const ActivityResult&) { requestUpdate(); });
+    } else {
+      showMessage(StrId::STR_DICT_LOW_MEMORY);
+    }
     return;
   }
   if (lookup && !lookup->pendingWord.empty()) {

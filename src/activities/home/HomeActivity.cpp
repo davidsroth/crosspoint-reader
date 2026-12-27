@@ -462,15 +462,17 @@ void HomeActivity::freeCoverBuffer() {
 }
 
 void HomeActivity::refreshWeatherNow() {
-  weatherRefreshing = true;
-  requestUpdate();
-  const bool ok = weatherStore.fetchAndSave();
-  weatherRefreshing = false;
-  if (ok) {
-    requestUpdate();
-  } else {
-    requestUpdate();
+  {
+    RenderLock lock;
+    weatherRefreshing = true;
   }
+  requestUpdateAndWait();
+  weatherStore.fetchAndSave();
+  {
+    RenderLock lock;
+    weatherRefreshing = false;
+  }
+  requestUpdate();
 }
 
 void HomeActivity::onWeatherTapped() {

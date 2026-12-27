@@ -136,6 +136,10 @@ inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const Mapp
       x < width - width / 3 && y >= height / 3 && y < height - height / 3) {
     return result;
   }
+  // Picco: reserve the bottom third for direct Chapters tap when this view has a menu.
+  if (BoardConfig::isPicco() && reserveReaderMenuTap && y >= height - height / 3) {
+    return result;
+  }
 
   // Give the whole page to the sole tap-enabled direction. When both accept
   // taps, split at the left third. RTL books and Inverted Tap each reverse
@@ -183,6 +187,18 @@ inline bool isTouchMenuGesture(const GfxRenderer& renderer, const MappedInputMan
     return true;
   }
   return isTouchMenuTap(renderer, input);
+}
+
+// Picco: tapping the full-width bottom third of a book page opens Chapters directly.
+inline bool isTouchChaptersTap(const GfxRenderer& renderer, const MappedInputManager& input) {
+  if (!BoardConfig::isPicco()) return false;
+  if (!input.hasTouch()) return false;
+  if (!SETTINGS.touchReaderControls) return false;
+  int x = 0;
+  int y = 0;
+  if (!input.wasScreenTapped(x, y)) return false;
+  const int height = renderer.getScreenHeight();
+  return y >= height - height / 3;
 }
 
 // One helper, blocking or deferred: the async form starts the refresh and

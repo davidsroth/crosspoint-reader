@@ -685,13 +685,41 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
         const float sectionProgress =
             section->pageCount > 0 ? static_cast<float>(startPage) / static_cast<float>(section->pageCount) : 0.0f;
         askCtx.progress = epub->calculateProgress(spineIndex, sectionProgress);
+        // Include surrounding text from the highlighted page itself plus neighbor
+        // pages so the model always sees the exact sentences around the highlight.
+        std::string prevText;
         if (startPage > 0) {
           auto prevP = section->loadPage(startPage - 1);
-          askCtx.contextBefore = extractPageText(prevP.get());
+          prevText = extractPageText(prevP.get());
         }
+        auto startP = section->loadPage(startPage);
+        const std::string startPageText = extractPageText(startP.get());
+        std::string endPageText = startPageText;
+        if (endPage != startPage && endPage < section->pageCount) {
+          auto endP = section->loadPage(endPage);
+          endPageText = extractPageText(endP.get());
+        }
+        std::string nextText;
         if (endPage + 1 < section->pageCount) {
           auto nextP = section->loadPage(endPage + 1);
-          askCtx.contextAfter = extractPageText(nextP.get());
+          nextText = extractPageText(nextP.get());
+        }
+        const size_t hitStart =
+            !askCtx.selection.empty() ? startPageText.find(askCtx.selection.substr(0, std::min<size_t>(48, askCtx.selection.size())))
+                                      : std::string::npos;
+        if (hitStart != std::string::npos) {
+          askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") + startPageText.substr(0, hitStart);
+        } else {
+          askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") + startPageText;
+        }
+        const std::string tailNeedle =
+            askCtx.selection.size() > 48 ? askCtx.selection.substr(askCtx.selection.size() - 48) : askCtx.selection;
+        const size_t hitEnd = !tailNeedle.empty() ? endPageText.rfind(tailNeedle) : std::string::npos;
+        if (hitEnd != std::string::npos) {
+          const size_t afterPos = hitEnd + tailNeedle.size();
+          askCtx.contextAfter = endPageText.substr(afterPos) + (nextText.empty() ? "" : "\n") + nextText;
+        } else {
+          askCtx.contextAfter = endPageText + (nextText.empty() ? "" : "\n") + nextText;
         }
       }
 
@@ -1103,6 +1131,46 @@ void EpubReaderActivity::loop() {
       openReaderMenu();
     }
     return;  // no build step before the menu shows
+  }
+
+  // Picco: tapping the bottom third of the reader page opens Chapters directly.
+  if (!atEndOfBook && ReaderUtils::isTouchChaptersTap(renderer, mappedInput)) {
+    haptic_feedback::touchAction();
+    if (usesToolbarMenu() && section) {
+      focusedTool = 0;
+      pendingManualTurn = 0;
+      openOverlay(Overlay::Contents);
+    } else {
+      int tocIndex = -1;
+      {
+        RenderLock lock;
+        tocIndex = currentTocIndex();
+        if (section) {
+          rememberCurrentContentOffset();
+          cachedSpineIndex = currentSpineIndex;
+          cachedChapterTotalPageCount = section->pageCount;
+          nextPageNumber = section->currentPage;
+        }
+        section.reset();
+      }
+      startActivityForResult(
+          std::make_unique<EpubReaderChapterSelectionActivity>(renderer, mappedInput, epub, tocIndex),
+          [this](const ActivityResult& result) {
+            if (result.isCancelled) {
+              requestUpdate();
+              return;
+            }
+            const auto& chapterResult = std::get<ChapterResult>(result.data);
+            RenderLock lock;
+            clearDeferredReposition();
+            currentSpineIndex = chapterResult.spineIndex;
+            pendingAnchor = chapterResult.anchor;
+            nextPageNumber = 0;
+            section.reset();
+            requestUpdate();
+          });
+    }
+    return;
   }
 
   if (footnoteDepth > 0 && mappedInput.wasReleased(MappedInputManager::Button::Back) &&
@@ -3115,11 +3183,46 @@ void EpubReaderActivity::handleOverlayInput() {
       case ReaderToolbarUi::Event::NextChapter:
         gotoSpine(currentSpineIndex + 1);
         return;
-      case ReaderToolbarUi::Event::Scrub:
-        gotoSpine(static_cast<int>((static_cast<float>(routed.permille) / 1000.0f) *
-                                       static_cast<float>(epub->getSpineItemsCount() - 1) +
-                                   0.5f));
+      case ReaderToolbarUi::Event::Scrub: {
+        // Map permille using the exact same byte-weighted cumulative spine scale
+        // as calculateProgress() / jumpToPercent() so tapping near the thumb
+        // never jumps to a different chapter on uneven books.
+        const size_t bookSize = epub->getBookSize();
+        const int spineCount = epub->getSpineItemsCount();
+        if (bookSize > 0 && spineCount > 0) {
+          const int clamped = std::clamp(routed.permille, 0, 1000);
+          size_t targetSize =
+              (bookSize / 1000) * static_cast<size_t>(clamped) + (bookSize % 1000) * static_cast<size_t>(clamped) / 1000;
+          if (clamped >= 1000) targetSize = bookSize - 1;
+          int targetSpine = epub->getSpineIndexForSize(targetSize);
+          if (targetSpine < 0) targetSpine = spineCount - 1;
+          const size_t prevCum = (targetSpine > 0) ? epub->getCumulativeSpineItemSize(targetSpine - 1) : 0;
+          const size_t cum = epub->getCumulativeSpineItemSize(targetSpine);
+          const size_t spineSize = (cum > prevCum) ? (cum - prevCum) : 0;
+          const float targetProg =
+              (spineSize == 0) ? 0.0f
+                               : std::clamp(static_cast<float>(targetSize - prevCum) / static_cast<float>(spineSize),
+                                            0.0f, 1.0f);
+          // Skip redundant reload if user tapped right on their current thumb position
+          const float curProg = (section && section->pageCount > 0)
+                                    ? static_cast<float>(section->currentPage) / static_cast<float>(section->pageCount)
+                                    : 0.0f;
+          if (targetSpine == currentSpineIndex && std::abs(targetProg - curProg) < 0.015f) {
+            return;
+          }
+          {
+            RenderLock lock;
+            clearDeferredReposition();
+            currentSpineIndex = targetSpine;
+            nextPageNumber = 0;
+            pendingSpineProgress = targetProg;
+            pendingPercentJump = true;
+            section.reset();
+          }
+          requestUpdate();
+        }
         return;
+      }
       default:
         break;
     }

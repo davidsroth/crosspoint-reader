@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Epub/Page.h>
+
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,6 +20,8 @@ struct LibrarianAskContext {
 
 // On-highlight AI reading companion backed by the user's Librarian server
 // (POST /v1/ask?format=json with Bearer token from /.crosspoint/librarian.json).
+// Supports nested Ask AI and offline Wiktionary definitions by long-pressing
+// any word or phrase inside an answer page.
 class LibrarianAskActivity final : public Activity {
  public:
   static constexpr const char* CONFIG_PATH = "/.crosspoint/librarian.json";
@@ -39,11 +44,27 @@ class LibrarianAskActivity final : public Activity {
     std::string answer;
   };
 
+  struct PromptCardLayout {
+    int cardX = 0;
+    int cardY = 0;
+    int cardW = 0;
+    int cardH = 0;
+    int rowH = 56;
+    int listTop = 0;
+    int snippetLines = 2;
+  };
+
+  PromptCardLayout computePromptLayout() const;
   bool loadConfig(std::string& urlOut, std::string& tokenOut) const;
   bool ensureWifiConnected();
   void askQuestion(const std::string& question);
   void launchCustomQuestion(const char* title);
+  void startAnswerSelection(int touchX, int touchY);
+  void launchNestedLookup(const std::string& word);
+  void launchNestedAsk(const std::string& selection);
   void repaginateAnswer();
+  void setLoadingState(const std::string& status, bool triggerFetch, const std::string& question = {});
+  void setErrorState(const std::string& err);
 
   void renderPromptPicker();
   void renderLoading();
@@ -56,11 +77,16 @@ class LibrarianAskActivity final : public Activity {
   std::string pendingQuestion;
   std::string statusText = "Connecting to Wi-Fi...";
   std::string errorText;
+  std::string toastText;
+  unsigned long toastUntilMs = 0;
   std::string answerText;
   std::vector<Turn> turns;
   std::vector<std::vector<std::string>> answerPages;
+  std::vector<std::unique_ptr<Page>> selectionPages;
+  std::string pendingNestedLookup;
+  std::string pendingNestedAsk;
   int currentPage = 0;
-  bool connectedWifiHere = false;
+  bool wifiWasOffOnEntry = false;
   bool pendingFetch = false;
   int fontId = 0;
 };

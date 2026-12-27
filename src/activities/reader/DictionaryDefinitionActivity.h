@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ClipSelectionActivity.h"
+#include "LibrarianAskActivity.h"
 #include "activities/Activity.h"
 #include "util/ButtonNavigator.h"
 #include "util/Dictionary.h"
@@ -27,6 +28,12 @@ class DictionaryDefinitionActivity final : public Activity {
         htmlDefinition(htmlDefinition) {}
 
   bool enableLookup(Dictionary& dictionary, std::string&& query);
+  // Standalone dictionary lookup (e.g. launched from LibrarianAskActivity) that
+  // owns its Dictionary instance for nested lookups inside the definition.
+  bool enableOwnedLookup(std::unique_ptr<Dictionary> ownedDictionary, std::string&& query);
+  // Carry book metadata so highlighting any word inside a definition can launch
+  // a nested Librarian Ask AI query with full book context.
+  void setAskContext(LibrarianAskContext ctx) { askContext = std::move(ctx); }
 
   void onEnter() override;
   void onExit() override;
@@ -106,7 +113,10 @@ class DictionaryDefinitionActivity final : public Activity {
 
   Definition content;
   const bool htmlDefinition;
+  std::unique_ptr<Dictionary> ownedDict;
   std::unique_ptr<LookupState> lookup;
+  LibrarianAskContext askContext;
+  std::string pendingAskSelection;
   StrId message = StrId::STR_DICT_NOT_FOUND;
   unsigned long messageTime = 0;
   bool messageVisible = false;

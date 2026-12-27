@@ -24,40 +24,6 @@ namespace {
 constexpr fui::ActionId ACTION_ROW = 1;
 constexpr fui::ActionId ACTION_SCAN = 2;
 constexpr fui::ActionId ACTION_PROMPT = 3;
-
-// Normalize curly apostrophe (U+2019, used by iOS Personal Hotspot names like
-// "David’s iPhone") to ASCII "'" so saved credentials always match scanned APs.
-std::string normalizeSsidQuotes(const std::string& s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (i + 2 < s.size() && static_cast<uint8_t>(s[i]) == 0xE2 && static_cast<uint8_t>(s[i + 1]) == 0x80 &&
-        (static_cast<uint8_t>(s[i + 2]) == 0x98 || static_cast<uint8_t>(s[i + 2]) == 0x99)) {
-      out.push_back('\'');
-      i += 2;
-    } else {
-      out.push_back(s[i]);
-    }
-  }
-  return out;
-}
-
-std::optional<WifiCredential> findSavedCredentialFuzzy(const std::string& ssid) {
-  if (auto exact = WIFI_STORE.findCredential(ssid)) return exact;
-  const std::string normTarget = normalizeSsidQuotes(ssid);
-  const size_t n = WIFI_STORE.getCredentialCount();
-  for (size_t i = 0; i < n; ++i) {
-    if (auto cred = WIFI_STORE.getCredentialAt(i)) {
-      if (normalizeSsidQuotes(cred->ssid) == normTarget) {
-        // Return with the actually-broadcast SSID so WiFi.begin() matches byte-for-byte.
-        WifiCredential matched = *cred;
-        matched.ssid = ssid;
-        return matched;
-      }
-    }
-  }
-  return std::nullopt;
-}
 }  // namespace
 
 WifiSelectionActivity::WifiSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -274,7 +240,7 @@ void WifiSelectionActivity::processWifiScanResults() {
       network.ssid = ssid;
       network.rssi = rssi;
       network.isEncrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
-      network.hasSavedPassword = findSavedCredentialFuzzy(network.ssid).has_value();
+      network.hasSavedPassword = WIFI_STORE.hasSavedCredential(network.ssid);
       networks.push_back(std::move(network));
     } else if (rssi > it->rssi) {
       it->rssi = rssi;
@@ -297,9 +263,11 @@ void WifiSelectionActivity::processWifiScanResults() {
   for (size_t i = 0; i < savedCount; ++i) {
     const auto cred = WIFI_STORE.getCredentialAt(i);
     if (!cred || cred->ssid.empty()) continue;
-    const std::string norm = normalizeSsidQuotes(cred->ssid);
-    const bool alreadyVisible = std::any_of(networks.begin(), networks.end(), [&norm](const WifiNetworkInfo& net) {
-      return normalizeSsidQuotes(net.ssid) == norm;
+    const bool alreadyVisible = std::any_of(networks.begin(), networks.end(), [&cred](const WifiNetworkInfo& net) {
+      if (net.ssid == cred->ssid) return true;
+      auto matched = WIFI_STORE.findCredential(net.ssid);
+      return matched && matched->password == cred->password && net.ssid.size() != 0 &&
+             net.hasSavedPassword && (net.ssid.find(cred->ssid.substr(0, std::min<size_t>(4, cred->ssid.size()))) == 0);
     });
     if (!alreadyVisible) {
       WifiNetworkInfo savedEntry;
@@ -483,7 +451,7 @@ bool WifiSelectionActivity::tryNextSavedNetworkFromScan() {
       }
     }
 
-    const auto cred = findSavedCredentialFuzzy(network.ssid);
+    const auto cred = WIFI_STORE.findCredential(network.ssid);
     if (cred && tryAutoConnectCredential(*cred)) {
       return true;
     }

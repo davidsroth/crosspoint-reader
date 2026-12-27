@@ -79,6 +79,11 @@ void DictionaryWordSelectActivity::performLookup() {
       requestUpdate();
       return;
     }
+    LibrarianAskContext askCtx;
+    askCtx.bookTitle = vocabulary.title;
+    askCtx.bookAuthor = vocabulary.author;
+    askCtx.chapterTitle = vocabulary.chapter;
+    activity->setAskContext(std::move(askCtx));
     startActivityForResult(std::move(activity), [this](const ActivityResult& result) {
       setResult(ActivityResult{result});
       finish();

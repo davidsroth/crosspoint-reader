@@ -245,7 +245,7 @@ void restartToHomeAfterStorageHandoff() {
 }
 
 void toggleFrontlight() {
-  if (!Frontlight.present()) return;
+  if (!Frontlight.present() || slideSwitchOwnsLight()) return;
   const bool lightOn = !Frontlight.isOn();
   Frontlight.setOn(lightOn);
   SETTINGS.frontlightOn = lightOn ? 1 : 0;
@@ -266,6 +266,10 @@ void handleSlideSwitch() {
   if (appliedAction == SETTINGS.slideSwitchAction && appliedOn == static_cast<int>(on)) return;
   appliedAction = SETTINGS.slideSwitchAction;
   appliedOn = on;
+  // Always keep IMU auto-rotate in sync with the active slide-switch binding:
+  // Rotation Lock binds auto-rotate to !switch; any other binding re-enables auto-rotate.
+  halTiltSensor.setAutoRotateEnabled(SETTINGS.slideSwitchAction == CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK ? !on
+                                                                                                                  : true);
   switch (SETTINGS.slideSwitchAction) {
     case CrossPointSettings::SLIDE_SWITCH_NIGHT_MODE:
       if ((SETTINGS.screenInverted != 0) == on) return;
@@ -278,7 +282,6 @@ void handleSlideSwitch() {
     case CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK:
       // Switch ON (down / LOW) = Rotation Locked (also puts QMI8658 IMU to 0 uA sleep!);
       // Switch OFF (up / HIGH) = Auto-Rotate Enabled.
-      halTiltSensor.setAutoRotateEnabled(!on);
       LOG_INF("SWITCH", "Rotation %s", on ? "LOCKED" : "AUTO");
       return;
     default:
@@ -648,9 +651,10 @@ void enterDeepSleep(bool fromTimeout = false) {
     APP_STATE.showBootScreen = true;
     APP_STATE.saveToFile();
     if (Storage.exists(SLEEP_FRAME_FILE)) Storage.remove(SLEEP_FRAME_FILE);
-    if (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0) {
-      Frontlight.setOn(true);
-    }
+    const bool restoreLightOn =
+        slideSwitchOwnsLight() ? gpio.isToggleSwitchOn()
+                               : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
+    Frontlight.setOn(restoreLightOn);
     bleturner::begin(pageturner::host, SETTINGS.ble);
     // Run our clean 22-frame wake waveform (old = ~fb) on the first resumed
     // frame so the 28 px black lock-screen border clears with zero ghosting.
@@ -872,9 +876,6 @@ void setup() {
                                     !BoardConfig::isPicco() && mappedInputManager.isPressed(recoveryButton);
 
   halTiltSensor.begin();
-#if FREEINK_DEVICE_PICCO
-  halTiltSensor.setAutoRotateEnabled(!gpio.isToggleSwitchOn());
-#endif
   halClock.begin();
 
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
@@ -921,14 +922,11 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
-#if FREEINK_DEVICE_PICCO
-  // Default Picco's side slide-switch to Rotation Lock (migrating legacy
-  // Frontlight default; Night Mode / Touch Controls overrides stay untouched).
-  if (SETTINGS.slideSwitchAction == CrossPointSettings::SLIDE_SWITCH_FRONTLIGHT) {
-    SETTINGS.slideSwitchAction = CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK;
-    SETTINGS.saveToFile();
-  }
-#endif
+  // CrossPointSettings.h already defaults Picco's slideSwitchAction to
+  // SLIDE_SWITCH_ROTATION_LOCK when the key is absent; never clobber an explicit
+  // user selection of Frontlight on subsequent boots.
+  // Re-apply orientation now that SETTINGS is loaded; handleSlideSwitch() below
+  // synchronizes IMU auto-rotate with the persisted slideSwitchAction.
   if (SETTINGS.dictionaryName[0] == '\0') {
     std::vector<DictionaryEntry> dicts;
     DictionaryRegistry::discover(dicts);
@@ -978,13 +976,16 @@ void setup() {
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
       }
-      if (!wakeHoldVerified && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP &&
-          !(FREEINK_DEVICE_PICCO && gpio.isUsbConnected())) {
+      // Picco already verified double-click/hold via piccoWakeHeld (ULP-FSM on
+      // battery, GPIO check on USB); skip the generic single-hold gate so changing
+      // shortPwrBtn away from SLEEP never rejects a valid Picco ULP wake.
+      if (!BoardConfig::isPicco() && !wakeHoldVerified &&
+          SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP) {
         LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
       }
-      if (!eegoWakeHeld && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP) {
+      if (!BoardConfig::isPicco() && !eegoWakeHeld && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP) {
         LOG_DBG("MAIN", "Power-button wake released before %lu ms, sleeping", EEGO_WAKE_HOLD_MS);
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
@@ -1528,7 +1529,13 @@ void loop() {
           const int stepped = (clamped == 0 || clamped == 100) ? clamped : ((clamped + 1) / 2) * 2;
           if (stepped != twoFingerLastBrightness) {
             twoFingerLastBrightness = stepped;
-            if (stepped == 0) {
+            const bool switchOwned = slideSwitchOwnsLight();
+            if (switchOwned) {
+              // When the slide switch owns frontlight on/off, adjust stored
+              // brightness only without overriding the physical switch state.
+              const uint8_t level = static_cast<uint8_t>(std::max(1, stepped));
+              Frontlight.setBrightness(level);
+            } else if (stepped == 0) {
               Frontlight.setOn(false);
             } else {
               if (!Frontlight.isOn()) Frontlight.setOn(true);
@@ -1544,10 +1551,22 @@ void loop() {
       twoFingerActive = false;
       if (twoFingerAdjusted) {
         twoFingerAdjusted = false;
-        if (twoFingerLastBrightness > 0 && SETTINGS.frontlightBrightness != twoFingerLastBrightness) {
-          SETTINGS.frontlightBrightness = static_cast<uint8_t>(twoFingerLastBrightness);
-          SETTINGS.saveToFile();
+        const bool switchOwned = slideSwitchOwnsLight();
+        bool changed = false;
+        const uint8_t savedBrightness =
+            static_cast<uint8_t>(switchOwned ? std::max(1, twoFingerLastBrightness) : twoFingerLastBrightness);
+        if (savedBrightness > 0 && SETTINGS.frontlightBrightness != savedBrightness) {
+          SETTINGS.frontlightBrightness = savedBrightness;
+          changed = true;
         }
+        if (!switchOwned) {
+          const uint8_t wantOn = Frontlight.isOn() ? 1 : 0;
+          if (SETTINGS.frontlightOn != wantOn) {
+            SETTINGS.frontlightOn = wantOn;
+            changed = true;
+          }
+        }
+        if (changed) SETTINGS.saveToFile();
         LOG_INF("LIGHT", "Two-finger brightness -> %d%% (%s)", twoFingerLastBrightness,
                 Frontlight.isOn() ? "on" : "off");
       }
@@ -1560,13 +1579,21 @@ void loop() {
 
   // Power down warm EPD charge-pump rails once idle for 1.8 s (keeps rapid page
   // turns ~240 ms faster while protecting the panel and saving battery).
-  static unsigned long lastPoweredOffForActivity = 0;
+  // Track EPD rail state independently of lastActivityTime (which shifts on
+  // activityDuration and is held on preventAutoSleep screens) and acquire
+  // RenderLock(Try) so we never race the render task on SPI.
+  static unsigned long lastDisplayActivityMs = millis();
+  static bool epdRailsOff = false;
+  if (gpio.rawInputActive() || RenderLock::peek()) {
+    lastDisplayActivityMs = millis();
+    epdRailsOff = false;
+  }
   constexpr unsigned long kPanelIdlePowerOffMs = 1800;
-  const bool epdRailsPoweredOff = (lastActivityTime == lastPoweredOffForActivity);
-  {
-    if (!epdRailsPoweredOff && (millis() - lastActivityTime) >= kPanelIdlePowerOffMs) {
-      lastPoweredOffForActivity = lastActivityTime;
+  if (!epdRailsOff && (millis() - lastDisplayActivityMs) >= kPanelIdlePowerOffMs) {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) {
       display.powerOffBetweenFrames();
+      epdRailsOff = true;
     }
   }
   // Time blocked in the activity (e.g. a synchronous download) is not idle
@@ -1605,8 +1632,8 @@ void loop() {
       // (~1-2 mA vs ~35 mA!) woken in <1 ms by touch INT, any key, or switch!
       powerManager.setPowerSaving(true);
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
-      if (epdRailsPoweredOff && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
-          !activityManager.preventAutoSleep() && (millis() - lastActivityTime) >= 2000) {
+      if (epdRailsOff && !RenderLock::peek() && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
+          !activityManager.preventAutoSleep() && (millis() - lastDisplayActivityMs) >= 2000) {
         powerManager.lightSleepIdle(gpio, 450);
       } else
 #endif
