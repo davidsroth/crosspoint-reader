@@ -93,12 +93,14 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     _isAwake = wake(wantTilt);
     _candidateOrientation = 0xFF;
     _candidateSinceMs = 0;
+    _unsteadySinceMs = 0;
     _gravityFilterInit = false;
     return;
   } else if (!wantAwake && _isAwake) {
     _isAwake = !deepSleep();
     _candidateOrientation = 0xFF;
     _candidateSinceMs = 0;
+    _unsteadySinceMs = 0;
     _gravityFilterInit = false;
     return;
   }
@@ -113,7 +115,9 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     return;
   }
 
-  const unsigned long pollInterval = wantTilt ? POLL_INTERVAL_MS : AUTO_ROTATE_POLL_MS;
+  const unsigned long autoRotatePollInterval =
+      (_candidateOrientation != 0xFF) ? AUTO_ROTATE_FAST_POLL_MS : AUTO_ROTATE_POLL_MS;
+  const unsigned long pollInterval = wantTilt ? POLL_INTERVAL_MS : autoRotatePollInterval;
   if ((now - _lastPollMs) < pollInterval) {
     return;
   }
@@ -124,26 +128,34 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     return;
   }
 
-  if (wantAutoRotate && (now - _lastAutoRotatePollMs) >= AUTO_ROTATE_POLL_MS) {
+  if (wantAutoRotate && (now - _lastAutoRotatePollMs) >= autoRotatePollInterval) {
     _lastAutoRotatePollMs = now;
     const float ax = sample.ax;
     const float ay = sample.ay;
     const float az = sample.az;
 
-    // Reject transient hand movement / shakes: only trust samples near 1g total acceleration.
+    // Reject sustained shakes, but tolerate brief wrist-turn acceleration spikes
+    // without wiping an in-progress rotation candidate.
     const float mag2 = ax * ax + ay * ay + az * az;
-    const bool steadyGravity = (mag2 >= 0.70f && mag2 <= 1.35f);
+    const bool steadyGravity = (mag2 >= 0.65f && mag2 <= 1.45f);
     if (!steadyGravity) {
-      _candidateOrientation = 0xFF;
-      _candidateSinceMs = 0;
+      if (_unsteadySinceMs == 0) {
+        _unsteadySinceMs = now;
+      } else if ((now - _unsteadySinceMs) >= UNSTEADY_RESET_MS) {
+        _candidateOrientation = 0xFF;
+        _candidateSinceMs = 0;
+      }
     } else {
+      _unsteadySinceMs = 0;
       if (!_gravityFilterInit) {
         _filtAx = ax;
         _filtAy = ay;
         _filtAz = az;
         _gravityFilterInit = true;
       } else {
-        constexpr float kAlpha = 0.25f;
+        // Fast exponential smoothing (0.60): settles past hysteresis ratio in 1-2
+        // samples (~50-100 ms) instead of lagging 1.5 s behind a clean turn.
+        constexpr float kAlpha = 0.60f;
         _filtAx = kAlpha * ax + (1.0f - kAlpha) * _filtAx;
         _filtAy = kAlpha * ay + (1.0f - kAlpha) * _filtAy;
         _filtAz = kAlpha * az + (1.0f - kAlpha) * _filtAz;
@@ -166,9 +178,9 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
       //   Landscape CW:       ay ~= +1.0g (Portrait left edge at top)
       //   Landscape CCW:      ay ~= -1.0g (Portrait right edge at top)
       uint8_t detected = 0xFF;
-      constexpr float kFlatZMax = 0.84f;
-      constexpr float kAxisMin = 0.50f;
-      constexpr float kAxisRatio = 1.85f;
+      constexpr float kFlatZMax = 0.86f;
+      constexpr float kAxisMin = 0.45f;
+      constexpr float kAxisRatio = 1.50f;
       if (absZ < kFlatZMax) {
         if (absX >= kAxisMin && absX >= absY * kAxisRatio) {
           detected = (_filtAx < 0.0f) ? CrossPointOrientation::PORTRAIT : CrossPointOrientation::INVERTED;
@@ -185,6 +197,7 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
           _autoRotateOrientation = detected;
           _autoRotatePending = true;
           _candidateOrientation = 0xFF;
+          _candidateSinceMs = 0;
           _hadActivity = true;
           LOG_INF("IMU", "Auto-rotate -> %u (filt=%.2f,%.2f,%.2f)", detected, _filtAx, _filtAy, _filtAz);
         }

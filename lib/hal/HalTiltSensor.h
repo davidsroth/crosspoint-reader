@@ -36,6 +36,7 @@ class HalTiltSensor {
   uint8_t _autoRotateOrientation = CrossPointOrientation::PORTRAIT;
   uint8_t _candidateOrientation = 0xFF;
   unsigned long _candidateSinceMs = 0;
+  unsigned long _unsteadySinceMs = 0;
   unsigned long _lastAutoRotatePollMs = 0;
   unsigned long _lastAccelLogMs = 0;
   bool _gravityFilterInit = false;
@@ -48,9 +49,11 @@ class HalTiltSensor {
   static constexpr float NEUTRAL_RATE_DPS = 50.0f;               // Must stop moving below this rate before next trigger
   static constexpr unsigned long COOLDOWN_MS = 600;              // Minimum ms between triggers
   static constexpr unsigned long POLL_INTERVAL_MS = 50;          // 20 Hz gyro polling
-  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 250;      // 4 Hz filtered gravity polling (low I2C/IMU power)
-  static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 750;      // Must hold new steady orientation before rotating
-  static constexpr unsigned long WAKE_STABILIZE_MS = 300;        // Ignore readings after wake
+  static constexpr unsigned long AUTO_ROTATE_POLL_MS = 160;      // ~6 Hz idle gravity polling (low I2C/IMU power)
+  static constexpr unsigned long AUTO_ROTATE_FAST_POLL_MS = 50;  // 20 Hz confirmation polling while rotating
+  static constexpr unsigned long AUTO_ROTATE_HOLD_MS = 220;      // Must hold new steady orientation before rotating
+  static constexpr unsigned long UNSTEADY_RESET_MS = 250;        // Ignore brief wrist-turn acceleration spikes
+  static constexpr unsigned long WAKE_STABILIZE_MS = 120;        // Ignore readings after wake
 
   mutable unsigned long _lastPollMs = 0;
 
@@ -73,6 +76,11 @@ class HalTiltSensor {
   // Enable/disable accelerometer-driven reader auto-rotate.
   void setAutoRotateEnabled(const bool enabled) { _autoRotateEnabled = enabled; }
   bool isAutoRotateEnabled() const { return _autoRotateEnabled; }
+
+  // True while a candidate orientation is actively being confirmed (skip deep/light idle sleep).
+  bool isAutoRotateTransitioning() const {
+    return _available && _isAwake && _autoRotateEnabled && _candidateOrientation != 0xFF;
+  }
 
   // Returns true once when a new stable orientation is detected.
   bool consumeAutoRotateOrientation(uint8_t& outOrientation);

@@ -1219,6 +1219,10 @@ void loop() {
   halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
   uint8_t autoOrient = 0;
   if (activityManager.isReaderActivity() && halTiltSensor.consumeAutoRotateOrientation(autoOrient)) {
+    // Boost back to 240 MHz immediately so chapter reflow + render runs at full speed
+    // instead of at 80 MHz idle power-saving clock.
+    powerManager.setPowerSaving(false);
+    lastActivityTime = millis();
     SETTINGS.orientation = autoOrient;
   }
 
@@ -1633,8 +1637,11 @@ void loop() {
       powerManager.setPowerSaving(true);
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
       if (epdRailsOff && !RenderLock::peek() && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
-          !activityManager.preventAutoSleep() && (millis() - lastDisplayActivityMs) >= 2000) {
-        powerManager.lightSleepIdle(gpio, 450);
+          !activityManager.preventAutoSleep() && !halTiltSensor.isAutoRotateTransitioning() &&
+          (millis() - lastDisplayActivityMs) >= 2000) {
+        const uint32_t sleepSliceMs =
+            (activityManager.isReaderActivity() && halTiltSensor.isAutoRotateEnabled()) ? 220 : 450;
+        powerManager.lightSleepIdle(gpio, sleepSliceMs);
       } else
 #endif
       {
