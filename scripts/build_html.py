@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import gzip
+import io
 import hashlib
 
 # PlatformIO runs this from the project root without __file__.
@@ -192,7 +193,7 @@ for root, _, files in os.walk(SRC_DIR):
             base_name = sanitize_identifier(f"{os.path.splitext(file)[0]}{suffix}")
             header_path = os.path.join(root, f"{base_name}.generated.h")
 
-            with open(header_path, "w", encoding="utf-8") as h:
+            with io.StringIO() as h:
                 h.write(HEADER_PREAMBLE)
                 h.write(HEADER_PRAGMA)
                 h.write(HEADER_INCLUDE)
@@ -216,6 +217,15 @@ for root, _, files in os.walk(SRC_DIR):
                 # echo it back as If-None-Match, enabling 304 responses.
                 etag = hashlib.sha256(compressed).hexdigest()[:16]
                 h.write(f'constexpr const char* {base_name}ETag = "\\"{etag}\\"";\n')
+                text = h.getvalue()
+
+            # Only rewrite when the content changed, to keep the mtime stable.
+            if os.path.exists(header_path):
+                with open(header_path, "r", encoding="utf-8") as existing:
+                    if existing.read() == text:
+                        continue
+            with open(header_path, "w", encoding="utf-8") as out:
+                out.write(text)
 
             print(f"Generated: {header_path}")
             print(f"  Original: {len(content)} bytes")

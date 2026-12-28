@@ -838,9 +838,17 @@ def _append_string_entry(lines: List[str], text: str, comment: str = "") -> None
 
 
 def _write_file(path: str, lines: List[str], verbose: bool = False) -> None:
+    text = "\n".join(lines) + "\n"
+    # Leave the mtime alone when nothing changed so mtime-based builders
+    # (fast-sim.py, ninja, make) do not rebuild dependents.
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            if f.read() == text:
+                return
+    except FileNotFoundError:
+        pass
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines))
-        f.write("\n")
+        f.write(text)
     if verbose:
         print(f"Generated: {path}")
 
