@@ -279,6 +279,21 @@ bool HomeWeatherStore::parseOpenMeteoResponse(const std::string& body) {
   return true;
 }
 
+void HomeWeatherStore::applyReading(const int64_t nowUtc, const int tempF, const int highF, const int lowF,
+                                    const int wmoCode, const bool isDay) {
+  const auto inUnit = [this](const int f) {
+    return config_.fahrenheit ? f : static_cast<int>(std::lround((f - 32) * 5.0 / 9.0));
+  };
+  fetchedAt_ = nowUtc;
+  currentTemp_ = inUnit(tempF);
+  todayHigh_ = inUnit(highF);
+  todayLow_ = inUnit(lowF);
+  currentCode_ = wmoCode;
+  currentIsDay_ = isDay;
+  hasCache_ = true;
+  saveCache();
+}
+
 bool HomeWeatherStore::fetchAndSave() {
   char url[384];
   std::snprintf(url, sizeof(url),

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "activities/Activity.h"
+#include "network/BleCompanion.h"
 
 struct LibrarianAskContext {
   std::string bookTitle;
@@ -20,6 +21,8 @@ struct LibrarianAskContext {
 
 // On-highlight AI reading companion backed by the user's Librarian server
 // (POST /v1/ask?format=json with Bearer token from /.crosspoint/librarian.json).
+// With a phone companion connected over BLE the phone asks the server instead, without Wi-Fi,
+// and can take the question by voice.
 // Supports nested Ask AI and offline Wiktionary definitions by long-pressing
 // any word or phrase inside an answer page.
 class LibrarianAskActivity final : public Activity {
@@ -35,6 +38,7 @@ class LibrarianAskActivity final : public Activity {
   void loop() override;
   void render(RenderLock&&) override;
   bool isReaderActivity() const override { return true; }
+  bool preventAutoSleep() override { return bleWaiting; }
 
  private:
   enum class Phase : uint8_t { PickPrompt, Loading, ShowingAnswer, Error };
@@ -54,7 +58,32 @@ class LibrarianAskActivity final : public Activity {
     int snippetLines = 2;
   };
 
+  // A request the phone is working on.
+  struct PhoneRequest {
+    std::string id;
+    std::string question;  // empty for voice
+    std::string transcript;
+    std::string preview;  // streamed answer so far
+    bool voice = false;
+    bool submitted = false;  // voice: the recording has ended
+    bool transcriptFinal = false;
+    uint32_t lastEventMs = 0;
+  };
+
   PromptCardLayout computePromptLayout() const;
+  std::string buildAskPayload(const std::string& question) const;
+  bool startPhoneAsk(const std::string& question);
+  void startPhoneVoice();
+  void beginPhoneWait(PhoneRequest request, const char* status);
+  void loopPhoneWait();
+  // True when the event ended the request.
+  bool handlePhoneEvent(const BleAskEvent& event);
+  void stopPhoneRecording();
+  void cancelPhoneRequest();
+  void phoneRequestFailed(const std::string& reason);
+  void leavePhoneWait();
+  void showAnswer(const std::string& question, const std::string& text);
+
   bool loadConfig(std::string& urlOut, std::string& tokenOut) const;
   bool ensureWifiConnected();
   void askQuestion(const std::string& question);
@@ -68,6 +97,7 @@ class LibrarianAskActivity final : public Activity {
 
   void renderPromptPicker();
   void renderLoading();
+  void renderPhoneWait();
   void renderAnswer();
   void renderError();
 
@@ -91,5 +121,11 @@ class LibrarianAskActivity final : public Activity {
   unsigned long prewarmStartedAt = 0;
   std::string prewarmSsid;
   bool pendingFetch = false;
+  PhoneRequest phone;
+  bool bleWaiting = false;
+  bool phoneRepaintPending = false;
+  uint32_t phonePaintedMs = 0;
+  bool shownPhoneConnected = false;  // what the prompt picker last drew
+  bool wifiOnly = false;             // the next question skips the phone
   int fontId = 0;
 };

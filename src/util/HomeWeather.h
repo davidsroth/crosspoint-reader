@@ -39,6 +39,9 @@ class HomeWeatherStore {
   bool loadConfig();
   bool loadCache();
   bool fetchAndSave();
+  // Replaces the current reading with one pushed by a phone (Fahrenheit) and saves the cache.
+  // Call loadConfig() and loadCache() first; the cached hourly forecast is kept.
+  void applyReading(int64_t nowUtc, int tempF, int highF, int lowF, int wmoCode, bool isDay);
 
   const HomeWeatherConfig& config() const { return config_; }
   bool hasCache() const { return hasCache_; }

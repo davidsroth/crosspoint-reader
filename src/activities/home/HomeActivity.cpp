@@ -33,6 +33,7 @@
 #include "components/HomeClockAssets.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/BleCompanion.h"
 #include "util/BookProgress.h"
 
 namespace {
@@ -402,6 +403,7 @@ void HomeActivity::onEnter() {
 
   weatherStore.loadConfig();
   weatherStore.loadCache();
+  bleCompanion.takeWeatherUpdate();  // already in the cache just loaded
   const int64_t nowUtc = currentUtcEpoch();
 #ifdef SIMULATOR
   pendingAutoWeatherFetch = weatherStore.isStale(nowUtc, 1800);
@@ -614,6 +616,14 @@ void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bo
 }
 
 void HomeActivity::loop() {
+  if (bleCompanion.takeWeatherUpdate()) {
+    {
+      RenderLock lock;
+      weatherStore.loadCache();
+    }
+    requestUpdate();
+  }
+
   const int menuCount = getMenuItemCount();
   const auto& metrics = UITheme::getInstance().getMetrics();
 

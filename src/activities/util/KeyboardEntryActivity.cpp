@@ -13,6 +13,7 @@
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/BleCompanion.h"
 
 namespace fui = freeink::ui;
 
@@ -182,7 +183,38 @@ void KeyboardEntryActivity::onEnter() {
   touchRouter.holdMs = TOUCH_LONG_PRESS_MS;
   touchRouter.overrideHoldMs = TOUCH_DEL_LONG_PRESS_MS;
   interactionsReady = false;
+  // Text the phone sent before this keyboard opened is not meant for it.
+  bleCompanion.clearKeyboardEvents();
+  bleCompanion.wake();
   requestUpdate();
+}
+
+bool KeyboardEntryActivity::takePhoneText() {
+  BleKeyboardEvent event;
+  if (!bleCompanion.popKeyboardEvent(event)) return false;
+  for (char& c : event.text) {
+    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+  }
+  const size_t limit = maxLength != 0 ? maxLength : 2048;
+  if (event.text.size() > limit) {
+    size_t end = limit;
+    while (end > 0 && (static_cast<uint8_t>(event.text[end]) & 0xC0) == 0x80) --end;
+    event.text.resize(end);
+  }
+  {
+    RenderLock lock;
+    text = std::move(event.text);
+    cursorPos = text.length();
+    cursorMode = false;
+    togglePos = false;
+    hintVisible = false;
+  }
+  if (event.submit) {
+    onComplete(text);
+  } else {
+    requestUpdate();
+  }
+  return true;
 }
 
 void KeyboardEntryActivity::onExit() { Activity::onExit(); }
@@ -571,6 +603,8 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
 }
 
 void KeyboardEntryActivity::loop() {
+  if (takePhoneText()) return;
+
   int tx = 0;
   int ty = 0;
 

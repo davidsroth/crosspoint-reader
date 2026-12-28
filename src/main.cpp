@@ -61,6 +61,7 @@
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/BleCompanion.h"
 #include "network/CrossPointWebServer.h"
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
@@ -314,6 +315,8 @@ bleturner::Heap heap() {
 // Runs on the radio's start task. Only TRIES the render lock: the render task can hold it through a
 // chapter build that is waiting for this very radio.
 bool releaseCaches() {
+  // The phone companion shares NimBLE; it has to be gone before the page turner starts it.
+  bleCompanion.yieldRadio();
   RenderLock lock(RenderLock::Mode::Try);
   if (!lock.ownsLock()) return false;
   fontCacheManager.releaseSdFontCaches();
@@ -592,6 +595,7 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
   deepSleepInProgress = true;
+  bleCompanion.stop();
   const bool bluetoothStopped = bleturner::beforeSleep(2000);
   if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
   sleepJoinFailed = false;
@@ -660,6 +664,7 @@ void enterDeepSleep(bool fromTimeout = false) {
                                : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
     Frontlight.setOn(restoreLightOn);
     bleturner::begin(pageturner::host, SETTINGS.ble);
+    bleCompanion.begin();
     // Run our clean 22-frame wake waveform (old = ~fb) on the first resumed
     // frame so the 28 px black lock-screen border clears with zero ghosting.
     display.requestResync();
@@ -969,6 +974,8 @@ void setup() {
   // timestamps, loan-expiry checks).
   trustedtime::init();
   bleturner::begin(pageturner::host, SETTINGS.ble);
+  // Not after a panic: a fault in the radio start must not repeat on every boot.
+  if (!rebootedFromPanic && !recoveryFirmwareMode) bleCompanion.begin();
 
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
@@ -1175,6 +1182,36 @@ static bool parseSerialNumber(const char* start, const char* end, long& value) {
 }
 #endif
 
+// Tells the phone companion which book is in front, or was last read.
+static void updateCompanionBook() {
+  static unsigned long lastUpdateMs = 0;
+  if (!bleCompanion.isActive() || millis() - lastUpdateMs < 2000) return;
+  lastUpdateMs = millis();
+
+  const auto& books = RECENT_BOOKS.getBooks();
+  if (books.empty()) return;
+  const RecentBook* book = &books.front();
+  for (const auto& candidate : books) {
+    if (candidate.path == APP_STATE.openEpubPath) book = &candidate;
+  }
+
+  static std::string progressPath;
+  static float progress = 0.0f;
+  if (progressPath != book->path) {
+    progressPath = book->path;
+    progress = 0.0f;
+  }
+  if (activityManager.isReaderActivity()) {
+    // The reader's position changes on the render task.
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) {
+      const ScreenshotInfo info = activityManager.getScreenshotInfo();
+      if (info.readerType != ScreenshotInfo::ReaderType::None) progress = info.progressPercent / 100.0f;
+    }
+  }
+  bleCompanion.setCurrentBook(book->title, book->author, progress);
+}
+
 void loop() {
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
@@ -1197,6 +1234,8 @@ void loop() {
   scene.storageBusy = activityManager.requiresExclusiveStorageLoop();
   scene.wifiOn = WiFi.getMode() != WIFI_MODE_NULL;
   bool remoteActed = bleturner::tick(scene);
+  updateCompanionBook();
+  bleCompanion.poll(scene.storageBusy);
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host. Do not run screenshots,
@@ -1661,7 +1700,9 @@ void loop() {
       // (~1-2 mA vs ~35 mA!) woken in <1 ms by touch INT, any key, or switch!
       powerManager.setPowerSaving(true);
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+      // A manual light sleep would drop the companion's advertising or link.
       if (epdRailsOff && !RenderLock::peek() && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
+          !bleCompanion.isActive() &&
           !activityManager.preventAutoSleep() && !halTiltSensor.isAutoRotateTransitioning() &&
           (millis() - lastDisplayActivityMs) >= 2000) {
         const uint32_t sleepSliceMs =

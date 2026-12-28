@@ -46,4 +46,7 @@ class HalClock {
   // Debouncing (skip if already synced once) is enforced by the caller, not here,
   // so the HAL stays free of any app-layer settings dependency.
   bool syncFromNTP();
+
+  // Write a UTC epoch to the RTC. False without an RTC or when the write fails.
+  bool setUtc(time_t utc);
 };
