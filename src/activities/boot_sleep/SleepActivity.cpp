@@ -14,6 +14,7 @@
 #include <I18n.h>
 #include <Memory.h>
 #include <PNGdec.h>
+#include <Utf8.h>
 #include <Xtc.h>
 
 #include <algorithm>
@@ -973,11 +974,60 @@ int drawLockProgressStamp(const GfxRenderer& renderer, int progress, int borderP
   return totalW;
 }
 
+// The lock-screen stamp fonts are ASCII only. Fold accented letters and typographic
+// punctuation so "Númenor" does not print as "NMENOR".
+std::string foldForStamp(const std::string& text) {
+  // U+00C0..U+00DF; U+00E0..U+00FF repeat it in lower case.
+  static constexpr const char* kLatin1[32] = {"A", "A", "A", "A", "A", "A", "AE", "C", "E",  "E", "E",
+                                              "E", "I", "I", "I", "I", "D", "N",  "O", "O",  "O", "O",
+                                              "O", "",  "O", "U", "U", "U", "U",  "Y", "TH", "SS"};
+  // U+0100..U+017F, one base letter each; the two ligatures are handled below.
+  static constexpr char kExtendedA[] =
+      "AAAAAACCCCCCCCDDDDEEEEEEEEEEGGGGGGGGHHHHIIIIIIIIIIIIJJKKKLLLLLLLLLLNNNNNNNNNOOOOOOOORRRRRRSSSSSSSSTTTTTT"
+      "UUUUUUUUUUUUWWYYYZZZZZZS";
+  static_assert(sizeof(kExtendedA) == 128 + 1);
+
+  std::string out;
+  out.reserve(text.size());
+  const auto* p = reinterpret_cast<const unsigned char*>(text.c_str());
+  while (const uint32_t cp = utf8NextCodepoint(&p)) {
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp == 0xFF) {
+      out.push_back('Y');
+    } else if (cp == 0xF7) {
+      continue;  // division sign
+    } else if (cp >= 0xC0 && cp <= 0xFF) {
+      out += kLatin1[cp & 0x1F];
+    } else if (cp == 0x132 || cp == 0x133) {
+      out += "IJ";
+    } else if (cp == 0x152 || cp == 0x153) {
+      out += "OE";
+    } else if (cp >= 0x100 && cp <= 0x17F) {
+      out.push_back(kExtendedA[cp - 0x100]);
+    } else if (cp == 0x218 || cp == 0x219) {
+      out.push_back('S');  // Romanian comma-below letters
+    } else if (cp == 0x21A || cp == 0x21B) {
+      out.push_back('T');
+    } else if (cp == 0x2018 || cp == 0x2019) {
+      out.push_back('\'');
+    } else if (cp == 0x2013 || cp == 0x2014) {
+      out.push_back('-');
+    } else if (cp == 0x2026) {
+      out += "...";
+    } else if (cp == 0xA0) {
+      out.push_back(' ');
+    }
+  }
+  return out;
+}
+
 int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, int borderPx, int rightReservedW) {
   constexpr int kSidePad = 24;
   constexpr int kBottomPad = 22;
   const int fallbackTopY = renderer.getScreenHeight() - borderPx - kBottomPad;
-  if (author.empty()) return fallbackTopY;
+  // With no author the title sits low enough to hit the percent stamp; lift it.
+  if (author.empty()) return rightReservedW > 0 ? fallbackTopY - 24 : fallbackTopY;
 
   constexpr size_t kCount = sizeof(BookGlyphAssets::kAuthorGlyphs) / sizeof(BookGlyphAssets::kAuthorGlyphs[0]);
   auto findGlyph = [&](char ch) -> const BookGlyphAssets::StampGlyph* {
@@ -989,7 +1039,7 @@ int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, 
 
   std::string upper;
   upper.reserve(author.size());
-  for (unsigned char c : author) {
+  for (unsigned char c : foldForStamp(author)) {
     const char uc = static_cast<char>(std::toupper(c));
     if (findGlyph(uc) != nullptr) {
       upper.push_back(uc);
@@ -1071,7 +1121,7 @@ void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, i
   std::string upper;
   upper.reserve(title.size());
   bool prevSpace = true;
-  for (unsigned char c : title) {
+  for (unsigned char c : foldForStamp(title)) {
     const char uc = static_cast<char>(std::toupper(c));
     if (uc == ' ' || uc == '\t' || uc == '\n' || uc == '\r') {
       if (!prevSpace) {
@@ -1091,39 +1141,50 @@ void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, i
   constexpr int kLineGap = 7;
   constexpr int kMaxLines = 4;
   const int innerW = renderer.getScreenWidth() - 2 * (borderPx + kSidePad);
-  const int maxW = innerW * 58 / 100;
-  if (maxW <= 60) return;
+  if (innerW * 58 / 100 <= 60) return;
 
-  // Split into words and wrap into up to 3 left-aligned lines.
-  std::vector<std::string> words;
-  size_t pos = 0;
-  while (pos < upper.size()) {
-    const size_t sp = upper.find(' ', pos);
-    if (sp == std::string::npos) {
-      words.push_back(upper.substr(pos));
-      break;
-    }
-    words.push_back(upper.substr(pos, sp - pos));
-    pos = sp + 1;
-  }
-
+  // Greedy word wrap into left-aligned lines; false if the text does not fit whole.
   std::vector<std::string> lines;
-  std::string cur;
-  for (const auto& word : words) {
-    const std::string candidate = cur.empty() ? word : (cur + " " + word);
-    if (!cur.empty() && measure(candidate) > maxW) {
-      lines.push_back(cur);
-      if (static_cast<int>(lines.size()) >= kMaxLines) {
-        cur.clear();
-        break;
+  const auto wrap = [&](const std::string& text, const int maxW) {
+    lines.clear();
+    std::string cur;
+    bool fits = true;
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t sp = text.find(' ', pos);
+      if (sp == std::string::npos) sp = text.size();
+      const std::string word = text.substr(pos, sp - pos);
+      pos = sp + 1;
+      if (measure(word) > maxW) fits = false;
+      const std::string candidate = cur.empty() ? word : (cur + " " + word);
+      if (!cur.empty() && measure(candidate) > maxW) {
+        lines.push_back(cur);
+        if (static_cast<int>(lines.size()) >= kMaxLines) return false;
+        cur = word;
+      } else {
+        cur = candidate;
       }
-      cur = word;
-    } else {
-      cur = candidate;
     }
-  }
-  if (!cur.empty() && static_cast<int>(lines.size()) < kMaxLines) {
-    lines.push_back(cur);
+    if (!cur.empty()) lines.push_back(cur);
+    return fits;
+  };
+
+  // A narrow column suits short titles. A long one gets the full width, then
+  // loses its subtitle, and only then is cut with an ellipsis.
+  int maxW = innerW * 58 / 100;
+  if (!wrap(upper, maxW)) {
+    maxW = innerW;
+    if (!wrap(upper, maxW)) {
+      const size_t colon = upper.find(':');
+      if (colon == std::string::npos || colon == 0 || !wrap(upper.substr(0, colon), maxW)) {
+        wrap(upper, maxW);
+        if (!lines.empty()) {
+          std::string& last = lines.back();
+          while (!last.empty() && measure(last + "...") > maxW) last.pop_back();
+          last += "...";
+        }
+      }
+    }
   }
   if (lines.empty()) return;
 
