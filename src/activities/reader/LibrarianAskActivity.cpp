@@ -170,8 +170,6 @@ void LibrarianAskActivity::onEnter() {
   phase = Phase::PickPrompt;
   bleWaiting = false;
   wifiOnly = false;
-  // Before any Wi-Fi: an idle radio can only restart while Wi-Fi is off.
-  bleCompanion.wake();
   bleCompanion.setCurrentBook(ctx.bookTitle, ctx.bookAuthor, ctx.progress);
   shownPhoneConnected = bleCompanion.isConnected();
   // Voice leads when the phone is there; otherwise the first preset does.
@@ -181,7 +179,7 @@ void LibrarianAskActivity::onEnter() {
 #ifndef SIMULATOR
   // Speculative non-blocking Wi-Fi pre-warm: start associating to the last-known
   // AP in the background while the user picks a preset or types their question.
-  // Eliminates the 3-5 s Wi-Fi join wait on submit!
+  // Release BLE advertising first so Wi-Fi gets full DMA heap and WIFI_PS_NONE.
   if (!shownPhoneConnected && WiFi.status() != WL_CONNECTED) {
     WIFI_STORE.loadFromFile();
     std::string targetSsid = WIFI_STORE.getLastConnectedSsid();
@@ -189,6 +187,7 @@ void LibrarianAskActivity::onEnter() {
     if (!targetSsid.empty()) cred = WIFI_STORE.findCredential(targetSsid);
     if (!cred && WIFI_STORE.getCredentialCount() > 0) cred = WIFI_STORE.getCredentialAt(0);
     if (cred && !cred->ssid.empty()) {
+      bleCompanion.yieldRadio();
       WiFi.persistent(false);
       WiFi.mode(WIFI_STA);
       WiFi.setSleep(false);
@@ -268,6 +267,7 @@ bool LibrarianAskActivity::ensureWifiConnected() {
   const size_t count = WIFI_STORE.getCredentialCount();
   if (count == 0) return false;
 
+  bleCompanion.yieldRadio();
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -1038,6 +1038,13 @@ void LibrarianAskActivity::loop() {
         if (bleCompanion.isConnected()) {
           startPhoneVoice();
         } else {
+#ifndef SIMULATOR
+          if (wifiWasOffOnEntry && WiFi.getMode() != WIFI_MODE_NULL) {
+            WiFi.disconnect(true);
+            WiFi.mode(WIFI_OFF);
+          }
+          prewarmStarted = false;
+#endif
           bleCompanion.wake();
           {
             RenderLock lock;

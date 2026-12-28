@@ -1235,7 +1235,7 @@ void loop() {
   scene.wifiOn = WiFi.getMode() != WIFI_MODE_NULL;
   bool remoteActed = bleturner::tick(scene);
   updateCompanionBook();
-  bleCompanion.poll(scene.storageBusy);
+  bleCompanion.poll(scene.storageBusy || scene.wifiOn);
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host. Do not run screenshots,

@@ -13,6 +13,7 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "WifiCredentialStore.h"
+#include "network/BleCompanion.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -189,6 +190,10 @@ void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   networkStatuses.clear();
   networkRowItems.clear();
   requestUpdate();
+
+  // Release BLE companion radio before bringing up Wi-Fi so the ESP32-S3 has
+  // full internal DMA heap and uncontested 2.4 GHz radio + WIFI_PS_NONE.
+  bleCompanion.yieldRadio();
 
   // Set WiFi mode to station
   WiFi.mode(WIFI_STA);
@@ -500,6 +505,8 @@ void WifiSelectionActivity::attemptConnection() {
   connectedIP.clear();
   connectionError.clear();
   requestUpdate();
+
+  bleCompanion.yieldRadio();
 
   WiFi.persistent(false);  // Credentials are managed by WifiCredentialStore; suppress SDK NVS auto-connect
   WiFi.mode(WIFI_STA);
