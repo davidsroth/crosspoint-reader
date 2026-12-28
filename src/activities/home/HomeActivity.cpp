@@ -29,6 +29,9 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#if FREEINK_DEVICE_PICCO
+#include "activities/demos/DeskClockActivity.h"
+#endif
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/HomeClockAssets.h"
 #include "components/UITheme.h"
@@ -774,6 +777,18 @@ void HomeActivity::loop() {
   // targets from the drawn covers by content.x on bezel-inset panels (EEGO A4).
   const Rect content = UITheme::getInstance().getContentArea(renderer);
   const int screenHeight = renderer.getScreenHeight();
+
+#if FREEINK_DEVICE_PICCO
+  // Tap the big clock for the landscape desk clock.
+  Rect clockRect = homeWeatherTapRect(content, screenHeight, metrics);
+  int clockCol = -1;
+  if (mappedInput.colTouch(clockCol, clockRect.x, clockRect.width, 1, clockRect.y - 174, clockRect.y - 30,
+                           clockRect.width) == MappedInputManager::RowTouch::Tap) {
+    startActivityForResult(std::make_unique<DeskClockActivity>(renderer, mappedInput),
+                           [this](const ActivityResult&) { requestUpdate(); });
+    return;
+  }
+#endif
 
   // Tap weather strip to refresh live weather.
   const Rect weatherRect = homeWeatherTapRect(content, screenHeight, metrics);
