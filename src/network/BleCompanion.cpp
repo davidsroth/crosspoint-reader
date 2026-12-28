@@ -209,13 +209,21 @@ void stopRadioLocked() {
   if (!running.load()) return;
   if (stackIsOurs()) {
     server->advertiseOnDisconnect(false);
-    NimBLEDevice::getAdvertising()->stop();
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    if (adv && adv->isAdvertising()) {
+      adv->stop();
+    }
     const uint16_t handle = connHandle.load();
     if (handle != BLE_HS_CONN_HANDLE_NONE) {
       server->disconnect(handle);
-      for (int i = 0; i < 20 && server->getConnectedCount() > 0; ++i) delay(10);
+      for (int i = 0; i < 20 && server->getConnectedCount() > 0; ++i) vTaskDelay(pdMS_TO_TICKS(10));
     }
+    // Let Core 0's NimBLE host_task drain the ble_hs_timer event queued by
+    // ble_gap_slave_reset_state() during adv->stop(); calling deinit() immediately
+    // zeroes ble_hs_timer.ev.fn while it is still queued in g_eventq_dflt -> PC=0 crash.
+    vTaskDelay(pdMS_TO_TICKS(60));
     if (!NimBLEDevice::deinit(true)) LOG_ERR("COMP", "NimBLE deinit failed");
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
   forgetStack();
   LOG_INF("COMP", "Radio stopped");
