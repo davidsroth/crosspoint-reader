@@ -247,6 +247,10 @@ void restartToHomeAfterStorageHandoff() {
 void toggleFrontlight() {
   if (!Frontlight.present() || slideSwitchOwnsLight()) return;
   const bool lightOn = !Frontlight.isOn();
+  if (lightOn) {
+    const uint8_t level = std::max<uint8_t>(1, SETTINGS.frontlightBrightness);
+    Frontlight.setBrightness(level);
+  }
   Frontlight.setOn(lightOn);
   SETTINGS.frontlightOn = lightOn ? 1 : 0;
   SETTINGS.saveToFile();
@@ -1500,23 +1504,31 @@ void loop() {
     activityManager.requestUpdate();
   }
 
-  // Global two-finger vertical drag -> live frontlight brightness up/down.
-  // Works in every orientation (Portrait, Inverted, Landscape) without any
-  // e-ink refresh; suppresses stray touch taps on release and persists once.
+  // Global two-finger gestures ->
+  //   - Vertical drag: live frontlight brightness up/down (zero e-ink refresh)
+  //   - Double-tap: toggle frontlight on/off (restores last saved brightness)
+  // Works in every orientation (Portrait, Inverted, Landscape) and suppresses
+  // stray single-finger taps underneath.
   if (Frontlight.present()) {
     static bool twoFingerActive = false;
     static bool twoFingerAdjusted = false;
     static int twoFingerAnchorY = 0;
     static int twoFingerStartBrightness = 0;
     static int twoFingerLastBrightness = 0;
+    static unsigned long twoFingerDownMs = 0;
+    static unsigned long lastTwoFingerTapMs = 0;
 
     int tfX = 0;
     int tfY = 0;
     if (mappedInputManager.getScreenTwoFingerCenter(tfX, tfY)) {
+      // Suppress underlying single-finger tap/page-turn on any 2-finger contact
+      // so quick 2-finger taps or drags never turn a page underneath.
+      gpio.suppressTouchContact();
       if (!twoFingerActive) {
         twoFingerActive = true;
         twoFingerAdjusted = false;
         twoFingerAnchorY = tfY;
+        twoFingerDownMs = millis();
         twoFingerStartBrightness = Frontlight.isOn() ? static_cast<int>(SETTINGS.frontlightBrightness) : 0;
         twoFingerLastBrightness = twoFingerStartBrightness;
       } else {
@@ -1524,7 +1536,6 @@ void loop() {
         constexpr int kDeadzonePx = 14;
         if (twoFingerAdjusted || std::abs(dy) >= kDeadzonePx) {
           twoFingerAdjusted = true;
-          gpio.suppressTouchContact();
           lastActivityTime = millis();
           const int spanPx = std::max(160, (renderer.getScreenHeight() * 55) / 100);
           const int effectiveDy = dy > 0 ? (dy - kDeadzonePx) : (dy + kDeadzonePx);
@@ -1548,13 +1559,12 @@ void loop() {
           }
         }
       }
-      if (twoFingerAdjusted) {
-        return;  // Don't pass two-finger brightness drag to the active UI
-      }
+      return;  // Don't pass two-finger gestures to the active UI
     } else if (twoFingerActive) {
       twoFingerActive = false;
       if (twoFingerAdjusted) {
         twoFingerAdjusted = false;
+        lastTwoFingerTapMs = 0;
         const bool switchOwned = slideSwitchOwnsLight();
         bool changed = false;
         const uint8_t savedBrightness =
@@ -1573,6 +1583,21 @@ void loop() {
         if (changed) SETTINGS.saveToFile();
         LOG_INF("LIGHT", "Two-finger brightness -> %d%% (%s)", twoFingerLastBrightness,
                 Frontlight.isOn() ? "on" : "off");
+      } else {
+        const unsigned long now = millis();
+        constexpr unsigned long kMaxTapHoldMs = 340;
+        constexpr unsigned long kDoubleTapWindowMs = 480;
+        if ((now - twoFingerDownMs) <= kMaxTapHoldMs) {
+          if (lastTwoFingerTapMs != 0 && (now - lastTwoFingerTapMs) <= kDoubleTapWindowMs) {
+            lastTwoFingerTapMs = 0;
+            lastActivityTime = now;
+            toggleFrontlight();
+          } else {
+            lastTwoFingerTapMs = now;
+          }
+        } else {
+          lastTwoFingerTapMs = 0;
+        }
       }
     }
   }
