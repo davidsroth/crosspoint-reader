@@ -2955,7 +2955,9 @@ void EpubReaderActivity::openOverlay(Overlay target) {
       break;
     case Overlay::Contents: {
       RenderLock lock;
-      panelIndex = currentTocIndex();
+      // Looked up once here: it scans the whole ToC on the SD card.
+      contentsMarkedIndex = currentTocIndex();
+      panelIndex = contentsMarkedIndex;
       // Fresh viewport opening on the current chapter, cursor shown or not.
       toolbarUi->nav().reset(panelIndex);
       toolbarUi->nav().top = panelIndex;
@@ -3082,6 +3084,7 @@ void EpubReaderActivity::renderOverlay() {
   if (overlay == Overlay::Contents) {
     model.panelTitle = tr(STR_TOOL_CONTENTS);
     model.itemCount = epub->getTocItemsCount();
+    model.markedIndex = contentsMarkedIndex;
     model.rowText = [this](int i) {
       const auto item = epub->getTocItem(i);
       const int depth = item.level > 1 ? (item.level - 1) * 2 : 0;

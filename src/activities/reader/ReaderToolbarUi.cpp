@@ -303,6 +303,10 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
     item.value = windowValues_[i].empty() ? nullptr : windowValues_[i].c_str();
     if (model_.rowCheckbox) model_.rowCheckbox(model_.rowCheckboxContext, index, item);
     item.actionValue = static_cast<int16_t>(index);
+    if (index == model_.markedIndex) {
+      item.bold = true;
+      item.value = "\xE2\x80\xA2";  // bullet
+    }
     windowItems_[i] = item;
   }
   listProps_.items = windowItems_;
