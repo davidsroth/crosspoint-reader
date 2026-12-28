@@ -113,6 +113,8 @@ The Home screen is the main entry point to the firmware. From here you can navig
 
 When saved reading progress is available, Lyra shows the percentage and a progress bar below the book title and author.
 
+Tap the weather strip to refresh it. Readings too old to trust are replaced by **Tap for weather**.
+
 ### 3.2 Reading Mode
 
 See [Reading Mode](#4-reading-mode) below for more information.

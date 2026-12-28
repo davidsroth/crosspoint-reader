@@ -347,9 +347,13 @@ HomeWeatherDisplay HomeWeatherStore::currentForTime(int64_t nowUtc) const {
   d.isDay = currentIsDay_;
   d.fetchedAt = fetchedAt_;
 
+  // Without a clock there is nothing to age the cache against.
+  if (nowUtc <= 0 || fetchedAt_ <= 0) return d;
+
   // Use the cached hourly entry closest to nowUtc when our live fetch is >30m old
   // so offline e-ink display tracks the day's forecast accurately.
-  if (nowUtc > 0 && (nowUtc - fetchedAt_) > 1800 && !hours_.empty()) {
+  const int64_t age = nowUtc - fetchedAt_;
+  if (age > 1800) {
     int64_t bestDiff = 3 * 3600;
     const HomeWeatherHour* best = nullptr;
     for (const auto& h : hours_) {
@@ -363,7 +367,33 @@ HomeWeatherDisplay HomeWeatherStore::currentForTime(int64_t nowUtc) const {
       d.temp = best->temp;
       d.wmoCode = best->wmoCode;
       d.isDay = best->isDay != 0;
+    } else if (age > 3 * 3600) {
+      d.valid = false;  // an old reading must not pass for the current one
+      return d;
     }
+  }
+
+  // The fetched high/low belong to the day of the fetch. On a later day take them
+  // from that day's forecast hours.
+  const auto sameLocalDay = [](int64_t a, int64_t b) {
+    const std::time_t ta = static_cast<std::time_t>(a);
+    const std::time_t tb = static_cast<std::time_t>(b);
+    struct tm x{};
+    struct tm y{};
+    localtime_r(&ta, &x);
+    localtime_r(&tb, &y);
+    return x.tm_year == y.tm_year && x.tm_yday == y.tm_yday;
+  };
+  if (!sameLocalDay(nowUtc, fetchedAt_)) {
+    int count = 0;
+    for (const auto& h : hours_) {
+      if (!sameLocalDay(nowUtc, h.epoch)) continue;
+      d.high = count == 0 ? h.temp : std::max<int>(d.high, h.temp);
+      d.low = count == 0 ? h.temp : std::min<int>(d.low, h.temp);
+      ++count;
+    }
+    // A partial day would give a wrong high or low.
+    if (count < 23) d.valid = false;
   }
   return d;
 }

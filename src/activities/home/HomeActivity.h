@@ -47,6 +47,7 @@ class HomeActivity final : public Activity {
   const bool cleanInitialRefresh;
   HomeWeatherStore weatherStore;
   bool weatherRefreshing = false;
+  bool weatherFailed = false;  // the last tapped refresh did not get new data
   bool pendingAutoWeatherFetch = false;
   int lastRenderedMinute = -1;
   unsigned long lastClockCheckMs = 0;
@@ -97,7 +98,7 @@ class HomeActivity final : public Activity {
   void resolveGridCoverPaths();
   void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
   void drawClockAndWeatherHero(const Rect& content, int topY, int bottomY);
-  void refreshWeatherNow();
+  void refreshWeatherNow(bool userRequested);
   void onWeatherTapped();
 
  public:

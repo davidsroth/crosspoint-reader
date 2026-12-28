@@ -463,16 +463,18 @@ void HomeActivity::freeCoverBuffer() {
   coverBufferStored = false;
 }
 
-void HomeActivity::refreshWeatherNow() {
+void HomeActivity::refreshWeatherNow(const bool userRequested) {
   {
     RenderLock lock;
     weatherRefreshing = true;
+    weatherFailed = false;
   }
   requestUpdateAndWait();
-  weatherStore.fetchAndSave();
+  const bool ok = weatherStore.fetchAndSave();
   {
     RenderLock lock;
     weatherRefreshing = false;
+    weatherFailed = userRequested && !ok;
   }
   requestUpdate();
 }
@@ -480,10 +482,10 @@ void HomeActivity::refreshWeatherNow() {
 void HomeActivity::onWeatherTapped() {
   haptic_feedback::touchAction();
 #ifdef SIMULATOR
-  refreshWeatherNow();
+  refreshWeatherNow(true);
 #else
   if (WiFi.status() == WL_CONNECTED) {
-    refreshWeatherNow();
+    refreshWeatherNow(true);
     return;
   }
   startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
@@ -492,7 +494,7 @@ void HomeActivity::onWeatherTapped() {
                              if (halClock.isAvailable()) {
                                halClock.syncFromNTP();
                              }
-                             weatherStore.fetchAndSave();
+                             weatherFailed = !weatherStore.fetchAndSave();
                              WiFi.disconnect(true);
                              WiFi.mode(WIFI_OFF);
                            }
@@ -575,6 +577,11 @@ void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bo
   }
 
   const HomeWeatherDisplay weather = weatherStore.currentForTime(currentUtcEpoch());
+  if (weatherFailed) {
+    const char* msg = "Couldn't update weather";
+    const int w = renderer.getTextWidth(SMALL_FONT_ID, msg);
+    renderer.drawText(SMALL_FONT_ID, centerX - w / 2, weatherY + 56, msg, true);
+  }
   if (!weather.valid) {
     char msg[64];
     std::snprintf(msg, sizeof(msg), "%s  -  Tap for weather", weather.city.c_str());
@@ -619,6 +626,7 @@ void HomeActivity::loop() {
     {
       RenderLock lock;
       weatherStore.loadCache();
+      weatherFailed = false;
     }
     requestUpdate();
   }
@@ -734,7 +742,7 @@ void HomeActivity::loop() {
   if (!coverGridUi && firstRenderDone) {
     if (pendingAutoWeatherFetch) {
       pendingAutoWeatherFetch = false;
-      refreshWeatherNow();
+      refreshWeatherNow(false);
       return;
     }
 
