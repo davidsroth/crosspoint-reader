@@ -705,8 +705,9 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
           nextText = extractPageText(nextP.get());
         }
         const size_t hitStart =
-            !askCtx.selection.empty() ? startPageText.find(askCtx.selection.substr(0, std::min<size_t>(48, askCtx.selection.size())))
-                                      : std::string::npos;
+            !askCtx.selection.empty()
+                ? startPageText.find(askCtx.selection.substr(0, std::min<size_t>(48, askCtx.selection.size())))
+                : std::string::npos;
         if (hitStart != std::string::npos) {
           askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") + startPageText.substr(0, hitStart);
         } else {
@@ -3191,8 +3192,8 @@ void EpubReaderActivity::handleOverlayInput() {
         const int spineCount = epub->getSpineItemsCount();
         if (bookSize > 0 && spineCount > 0) {
           const int clamped = std::clamp(routed.permille, 0, 1000);
-          size_t targetSize =
-              (bookSize / 1000) * static_cast<size_t>(clamped) + (bookSize % 1000) * static_cast<size_t>(clamped) / 1000;
+          size_t targetSize = (bookSize / 1000) * static_cast<size_t>(clamped) +
+                              (bookSize % 1000) * static_cast<size_t>(clamped) / 1000;
           if (clamped >= 1000) targetSize = bookSize - 1;
           int targetSpine = epub->getSpineIndexForSize(targetSize);
           if (targetSpine < 0) targetSpine = spineCount - 1;
@@ -3200,9 +3201,9 @@ void EpubReaderActivity::handleOverlayInput() {
           const size_t cum = epub->getCumulativeSpineItemSize(targetSpine);
           const size_t spineSize = (cum > prevCum) ? (cum - prevCum) : 0;
           const float targetProg =
-              (spineSize == 0) ? 0.0f
-                               : std::clamp(static_cast<float>(targetSize - prevCum) / static_cast<float>(spineSize),
-                                            0.0f, 1.0f);
+              (spineSize == 0)
+                  ? 0.0f
+                  : std::clamp(static_cast<float>(targetSize - prevCum) / static_cast<float>(spineSize), 0.0f, 1.0f);
           // Skip redundant reload if user tapped right on their current thumb position
           const float curProg = (section && section->pageCount > 0)
                                     ? static_cast<float>(section->currentPage) / static_cast<float>(section->pageCount)

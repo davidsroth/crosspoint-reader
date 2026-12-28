@@ -884,17 +884,17 @@ const uint8_t* selectBookGlyph(const std::string& bookPath, const std::string& t
     }
     return false;
   };
-  if (hasAny({"history", "fukuyama", "republic", "empire", "rome", "roman", "greek", "athens", "democracy",
-              "politics", "political", "philosophy", "hegel", "plato", "aristotle", "civilization", "state",
-              "sovereign", "liberal", "last man", "leviathan", "prince"})) {
+  if (hasAny({"history",   "fukuyama",  "republic",  "empire",     "rome",      "roman", "greek",     "athens",
+              "democracy", "politics",  "political", "philosophy", "hegel",     "plato", "aristotle", "civilization",
+              "state",     "sovereign", "liberal",   "last man",   "leviathan", "prince"})) {
     return BookGlyphAssets::kGlyph_Classical;
   }
-  if (hasAny({"dune", "foundation", "mars", "space", "star", "cosmos", "galaxy", "planet", "solar", "robot",
-              "android", "hyperion", "neuromancer", "ender", "three-body", "orbit"})) {
+  if (hasAny({"dune", "foundation", "mars", "space", "star", "cosmos", "galaxy", "planet", "solar", "robot", "android",
+              "hyperion", "neuromancer", "ender", "three-body", "orbit"})) {
     return BookGlyphAssets::kGlyph_Cosmos;
   }
-  if (hasAny({"odyssey", "moby", "whale", "ocean", "sea", "voyage", "island", "ship", "sail", "captain",
-              "treasure", "mariner", "nautilus"})) {
+  if (hasAny({"odyssey", "moby", "whale", "ocean", "sea", "voyage", "island", "ship", "sail", "captain", "treasure",
+              "mariner", "nautilus"})) {
     return BookGlyphAssets::kGlyph_Voyage;
   }
   if (hasAny({"mountain", "peak", "ring", "hobbit", "tolkien", "dragon", "forest", "walden", "wild", "earthsea",
@@ -1011,7 +1011,8 @@ int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, 
 
   constexpr int kTracking = 2;
   constexpr int kLineGap = 6;
-  const int maxW = renderer.getScreenWidth() - 2 * (borderPx + kSidePad) - (rightReservedW > 0 ? rightReservedW + 24 : 0);
+  const int maxW =
+      renderer.getScreenWidth() - 2 * (borderPx + kSidePad) - (rightReservedW > 0 ? rightReservedW + 24 : 0);
   if (maxW <= 40) return fallbackTopY;
 
   int capInkBottom = 18;

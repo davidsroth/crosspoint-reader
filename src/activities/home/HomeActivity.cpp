@@ -122,7 +122,7 @@ void drawMonoString(const GfxRenderer& renderer, const char* text, int x, int ba
 int64_t currentUtcEpoch() {
   const std::time_t now = std::time(nullptr);
   if (now > 1600000000) return static_cast<int64_t>(now);
-  struct tm localTm {};
+  struct tm localTm{};
   if (halClock.isAvailable() && halClock.localTime(localTm)) {
     return static_cast<int64_t>(std::mktime(&localTm));
   }
@@ -507,7 +507,7 @@ void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bo
   const int centerX = content.x + content.width / 2;
 
   // --- 1. Digital Clock (12h) ---
-  struct tm nowTm {};
+  struct tm nowTm{};
   bool haveTime = halClock.isAvailable() && halClock.localTime(nowTm);
   if (!haveTime) {
     const std::time_t t = std::time(nullptr);
@@ -533,8 +533,7 @@ void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bo
     }
 
     static const char* kWeekdays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    static const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const char* wd = (nowTm.tm_wday >= 0 && nowTm.tm_wday < 7) ? kWeekdays[nowTm.tm_wday] : "";
     const char* mo = (nowTm.tm_mon >= 0 && nowTm.tm_mon < 12) ? kMonths[nowTm.tm_mon] : "";
     std::snprintf(dateStr, sizeof(dateStr), "%s, %s %d", wd, mo, nowTm.tm_mday);
@@ -742,7 +741,7 @@ void HomeActivity::loop() {
     const unsigned long nowMs = millis();
     if (nowMs - lastClockCheckMs >= 2000) {
       lastClockCheckMs = nowMs;
-      struct tm nowTm {};
+      struct tm nowTm{};
       bool haveTime = halClock.isAvailable() && halClock.localTime(nowTm);
       if (!haveTime) {
         const std::time_t t = std::time(nullptr);
@@ -772,7 +771,8 @@ void HomeActivity::loop() {
   const Rect weatherRect = homeWeatherTapRect(content, screenHeight, metrics);
   int weatherCol = -1;
   if (mappedInput.colTouch(weatherCol, weatherRect.x, weatherRect.width, 1, weatherRect.y,
-                           weatherRect.y + weatherRect.height, weatherRect.width) == MappedInputManager::RowTouch::Tap) {
+                           weatherRect.y + weatherRect.height,
+                           weatherRect.width) == MappedInputManager::RowTouch::Tap) {
     onWeatherTapped();
     return;
   }
@@ -782,9 +782,9 @@ void HomeActivity::loop() {
   const int coverColumnWidth = (content.width - 2 * metrics.contentSidePadding) / coverColumnCount;
   const int coverY = homeCoverTop(content, screenHeight, metrics);
   int touchedBook = -1;
-  const auto coverTouch = mappedInput.colTouch(touchedBook, content.x + metrics.contentSidePadding, coverColumnWidth,
-                                               recentCount, coverY, coverY + metrics.homeCoverTileHeight,
-                                               coverColumnWidth);
+  const auto coverTouch =
+      mappedInput.colTouch(touchedBook, content.x + metrics.contentSidePadding, coverColumnWidth, recentCount, coverY,
+                           coverY + metrics.homeCoverTileHeight, coverColumnWidth);
   if (coverTouch != MappedInputManager::RowTouch::None) {
     if (coverTouch == MappedInputManager::RowTouch::Down) {
       if (selectorIndex != touchedBook) {
@@ -902,8 +902,8 @@ void HomeActivity::render(RenderLock&&) {
   coverRectW = content.width;
   coverRectH = metrics.homeCoverTileHeight;
 
-  GUI.drawRecentBookCover(renderer, Rect{content.x, coverY, content.width, metrics.homeCoverTileHeight},
-                          recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
+  GUI.drawRecentBookCover(renderer, Rect{content.x, coverY, content.width, metrics.homeCoverTileHeight}, recentBooks,
+                          selectorIndex, coverRendered, coverBufferStored, bufferRestored,
                           std::bind(&HomeActivity::storeCoverBuffer, this), continueReadingProgress);
 
   // Hero digital clock, date, and weather centered below the book card, above the icon dock.
@@ -939,7 +939,8 @@ void HomeActivity::render(RenderLock&&) {
   if (!firstRenderDone && BoardConfig::isPicco() && renderer.supportsAsyncRefresh()) {
     renderer.displayBufferAsync(cleanInitialRefresh ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
   } else {
-    renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+    renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH
+                                                                   : HalDisplay::FAST_REFRESH);
   }
 
   firstRenderDone = true;

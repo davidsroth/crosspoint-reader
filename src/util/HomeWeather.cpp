@@ -98,8 +98,8 @@ bool findJsonNumberArray(const std::string& json, const char* key, std::vector<d
   out.clear();
   size_t cur = pos + 1;
   while (cur < end) {
-    while (cur < end && (json[cur] == ' ' || json[cur] == ',' || json[cur] == '\n' || json[cur] == '\r' ||
-                         json[cur] == '\t')) {
+    while (cur < end &&
+           (json[cur] == ' ' || json[cur] == ',' || json[cur] == '\n' || json[cur] == '\r' || json[cur] == '\t')) {
       cur++;
     }
     if (cur >= end) break;
@@ -198,10 +198,9 @@ bool HomeWeatherStore::saveCache() const {
   std::string out;
   out.reserve(2048);
   char header[256];
-  std::snprintf(header, sizeof(header),
-                "{\"fetchedAt\":%lld,\"temp\":%d,\"code\":%d,\"isDay\":%d,\"high\":%d,\"low\":%d",
-                static_cast<long long>(fetchedAt_), currentTemp_, currentCode_, currentIsDay_ ? 1 : 0, todayHigh_,
-                todayLow_);
+  std::snprintf(
+      header, sizeof(header), "{\"fetchedAt\":%lld,\"temp\":%d,\"code\":%d,\"isDay\":%d,\"high\":%d,\"low\":%d",
+      static_cast<long long>(fetchedAt_), currentTemp_, currentCode_, currentIsDay_ ? 1 : 0, todayHigh_, todayLow_);
   out += header;
 
   auto appendArr = [&](const char* name, auto getter) {
@@ -383,7 +382,8 @@ const char* HomeWeatherStore::conditionLabel(int wmoCode) {
 }
 
 const uint8_t* HomeWeatherStore::conditionIcon(int wmoCode, bool isDay) {
-  if (wmoCode == 0 || wmoCode == 1) return isDay ? HomeClockAssets::kWeatherIcon_Sun : HomeClockAssets::kWeatherIcon_Moon;
+  if (wmoCode == 0 || wmoCode == 1)
+    return isDay ? HomeClockAssets::kWeatherIcon_Sun : HomeClockAssets::kWeatherIcon_Moon;
   if (wmoCode == 2) return HomeClockAssets::kWeatherIcon_PartlyCloudy;
   if (wmoCode == 3) return HomeClockAssets::kWeatherIcon_Cloudy;
   if (wmoCode == 45 || wmoCode == 48) return HomeClockAssets::kWeatherIcon_Fog;
