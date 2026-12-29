@@ -101,7 +101,8 @@ namespace {
 // v87: Measuring capitals from outlines changes the scale and wrap width of drop caps.
 // v88: Chinese double quotes and newly drawn list numbers can change line breaks.
 // v89: Four more Hebrew marks (U+05A2, U+05BA, U+05C5, U+05C7) have no width.
-constexpr uint8_t SECTION_FILE_VERSION = 89;
+// v90: Focus Reading keeps marks with their letter and leaves words in Arabic script regular.
+constexpr uint8_t SECTION_FILE_VERSION = 90;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

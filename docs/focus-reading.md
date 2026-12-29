@@ -30,4 +30,5 @@ Toggling the setting invalidates affected EPUB section caches for the current la
 ## Notes
 
 - Focus Reading only applies to regular body text. Already-bold text (headings, emphasis) is left unchanged.
+- Words in Arabic script (including Persian and Urdu), Indic scripts, Thai, Lao and Thaana stay regular.
 - The setting is per-device, not per-book — it applies to all books while enabled.

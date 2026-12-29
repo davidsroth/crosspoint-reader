@@ -91,6 +91,11 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
+### Version 90
+
+Focus Reading no longer separates a letter from its marks, and words in Arabic script stay regular. The
+reader rebuilds complete and partial sections. The binary layout is unchanged.
+
 ### Version 89
 
 The Hebrew marks U+05A2, U+05BA, U+05C5, and U+05C7 no longer take up width. The reader
@@ -496,15 +501,15 @@ superscript, and subscript. The format also includes:
   on-disk order mirrors the in-RAM arena so the firmware reads a whole block
   payload with a single allocation and a single SD read
 
-The ImHex pattern below accepts completed version 89 sections and rejects
-partial sections marked `0xC1`.
+The ImHex pattern below accepts completed version 90 sections and rejects
+partial sections marked `0xC0`.
 
 ```c++
 import std.mem;
 import std.string;
 import std.core;
 
-#define EXPECTED_VERSION 89
+#define EXPECTED_VERSION 90
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
