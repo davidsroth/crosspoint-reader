@@ -96,13 +96,14 @@ namespace {
 // v81: Support final shaping of Arabic ae (U+06D5)
 // v83: Lines store whether they are a heading and, in tables, their cell's right edge, for reading guidelines.
 // v84: Record non-TOC anchors on their exact rendered page (including multi-page paragraphs and carry-over).
-// v85: Built-in fonts are drawn from outlines. Sizes, headings, kerning and more scripts have new widths.
-// v86: Chinese and Japanese books have full-width dashes and ellipses, and more signs have a drawing.
-// v87: Measuring capitals from outlines changes the scale and wrap width of drop caps.
-// v88: Chinese double quotes and newly drawn list numbers can change line breaks.
-// v89: Four more Hebrew marks (U+05A2, U+05BA, U+05C5, U+05C7) have no width.
-// v90: Focus Reading keeps marks with their letter and leaves words in Arabic script regular.
-constexpr uint8_t SECTION_FILE_VERSION = 90;
+// v85: Footnotes are stored on the page their reference is drawn on, also after hyphenated words.
+// v86: Built-in fonts are drawn from outlines. Sizes, headings, kerning and more scripts have new widths.
+// v87: Chinese and Japanese books have full-width dashes and ellipses, and more signs have a drawing.
+// v88: Measuring capitals from outlines changes the scale and wrap width of drop caps.
+// v89: Chinese double quotes and newly drawn list numbers can change line breaks.
+// v90: Four more Hebrew marks (U+05A2, U+05BA, U+05C5, U+05C7) have no width.
+// v91: Focus Reading keeps marks with their letter and leaves words in Arabic script regular.
+constexpr uint8_t SECTION_FILE_VERSION = 91;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

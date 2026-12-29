@@ -91,39 +91,45 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
-### Version 90
+### Version 91
 
 Focus Reading no longer separates a letter from its marks, and words in Arabic script stay regular. The
 reader rebuilds complete and partial sections. The binary layout is unchanged.
 
-### Version 89
+### Version 90
 
 The Hebrew marks U+05A2, U+05BA, U+05C5, and U+05C7 no longer take up width. The reader
 rebuilds complete and partial sections. The binary layout is unchanged.
 
-### Version 88
+### Version 89
 
 Chinese opening and closing double quotes now occupy a full character cell. Parenthesized
 numbers and additional Cantonese characters also have drawings. The reader rebuilds complete
 and partial sections to account for changed widths. Sync and link lookups ignore indexes
 from older versions while a section awaits rebuilding. The binary layout is unchanged.
 
-### Version 87
+### Version 88
 
 The binary layout is unchanged. The reader now measures capital letters from outlines at every
 size. This can change the width reserved for a drop cap. The reader rebuilds completed and
 partial sections so the lines beside the letter wrap at the correct position.
 
-### Version 86
+### Version 87
 
 Binary layout unchanged. Chinese and Japanese books have full-width dashes and ellipses, and more
 characters have a drawing. Both change text widths, so completed and partial layouts are rebuilt.
 
-### Version 85
+### Version 86
 
 Binary layout unchanged. Built-in fonts are drawn from outlines: new font ids, more sizes for
 headings and small caps, and new widths for kerning and for scripts the old fonts lacked.
 The ids also depend on which fonts are built in, so firmware with other fonts lays books out again.
+
+### Version 85
+
+Binary layout unchanged from Version 77. Each footnote is stored on the page its
+reference is drawn on; words hyphenated earlier in the paragraph used to put it one page
+too early. Completed and partial sections rebuild.
 
 ### Version 84
 
@@ -501,15 +507,15 @@ superscript, and subscript. The format also includes:
   on-disk order mirrors the in-RAM arena so the firmware reads a whole block
   payload with a single allocation and a single SD read
 
-The ImHex pattern below accepts completed version 90 sections and rejects
-partial sections marked `0xC0`.
+The ImHex pattern below accepts completed version 91 sections and rejects
+partial sections marked `0xBF`.
 
 ```c++
 import std.mem;
 import std.string;
 import std.core;
 
-#define EXPECTED_VERSION 90
+#define EXPECTED_VERSION 91
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
