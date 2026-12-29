@@ -491,15 +491,15 @@ superscript, and subscript. The format also includes:
   on-disk order mirrors the in-RAM arena so the firmware reads a whole block
   payload with a single allocation and a single SD read
 
-ImHex pattern for completed Sections. This pattern accepts version 85 only and
-rejects partial Sections marked `0xC7`.
+The ImHex pattern below accepts completed version 88 sections and rejects
+partial sections marked `0xC2`.
 
 ```c++
 import std.mem;
 import std.string;
 import std.core;
 
-#define EXPECTED_VERSION 85
+#define EXPECTED_VERSION 88
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
