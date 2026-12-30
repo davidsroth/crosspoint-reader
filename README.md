@@ -1,5 +1,17 @@
 # CrossPoint Reader
 
+> **This is a personal fork** of [crosspoint-reader/crosspoint-reader](https://github.com/crosspoint-reader/crosspoint-reader), tuned for the BOOX Picco. The work is on `feat/picco-upstream-merge`.
+>
+> - Home with clock and weather, upright or sideways, with a 2x2 book grid in landscape
+> - A library of server and on-card books with covers, author folders and downloads
+> - Articles from Readeck
+> - "Ask the librarian" about a highlighted passage, with follow-ups and voice
+> - Lock screen art per book, author or genre
+> - A paired Bluetooth link to a phone, for sending, typing and dictating
+> - Page bars in place of page counters, and consistent side buttons in both landscapes
+>
+> The library, article and librarian features need a companion server that is not part of this repository. Builds here are not tested on other devices beyond a compile of the default target. For supported releases, use the upstream project.
+
 [![Fund contributors](https://img.shields.io/badge/%F0%9F%91%91_Fund_contributors-royalty.dev-BB953A?style=for-the-badge&labelColor=1a1a1a)](https://app.royalty.dev/crosspoint-reader/crosspoint-reader)
 
 CrossPoint is open-source e-reader firmware - community-built, fully hackable, free forever. It's maintained by a growing community of developers and readers who believe your device should do what you want - not what a manufacturer decided for you.
