@@ -18,6 +18,7 @@
 #include "CrossPointSettings.h"
 #include "HapticFeedback.h"
 #include "ReaderUtils.h"
+#include "components/ChunkedScrollbar.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UITheme.h"
 #include "util/DictHtmlPages.h"
@@ -182,6 +183,12 @@ DictionaryDefinitionActivity::BodyArea DictionaryDefinitionActivity::bodyArea() 
   const int bottomArea = std::max(bottom, metrics.buttonHintsHeight) + metrics.verticalSpacing;
   return {x, y, renderer.getScreenWidth() - contentLeft - contentRight - 2 * metrics.contentSidePadding,
           renderer.getScreenHeight() - y - bottomArea};
+}
+
+// The page bar sits in the body's right padding.
+Rect DictionaryDefinitionActivity::scrollTrack() const {
+  const BodyArea body = bodyArea();
+  return Rect{body.x + body.width + 6, body.y, chunked_scrollbar::kWidth, body.height};
 }
 
 // Styled path: lay the HTML definition out through the EPUB chapter parser
@@ -662,6 +669,17 @@ void DictionaryDefinitionActivity::loop() {
 
   // Page navigation must keep polling input while the render task refreshes the display.
   auto currentPage = std::atomic_ref(content.currentPage);
+  int tapX = 0, tapY = 0;
+  if (mappedInput.wasScreenTapped(tapX, tapY)) {
+    const int chunk = chunked_scrollbar::pageAt(scrollTrack(), tapX, tapY, totalPages);
+    if (chunk >= 0) {
+      haptic_feedback::touchAction();
+      currentPage = chunk;
+      content.selection.valid = false;
+      requestUpdate();
+      return;
+    }
+  }
   const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput);
   if (touch.prev || touch.next) {
     const bool canTurn = touch.prev ? currentPage > 0 : currentPage + 1 < totalPages;
@@ -742,12 +760,8 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   const int contentWidth = renderer.getScreenWidth() - hintGutterWidth;
   const int contentY = isInverted ? metrics.buttonHintsHeight : 0;
 
-  char counter[16] = {};
-  if (totalPages > 1) {
-    snprintf(counter, sizeof(counter), "%d/%d", currentPage + 1, totalPages);
-  }
   GUI.drawHeader(renderer, Rect{contentX, contentY + metrics.topPadding, contentWidth, metrics.headerHeight},
-                 content.headword.c_str(), counter[0] ? counter : nullptr);
+                 content.headword.c_str(), nullptr);
 
   // Body: two-pass draw inside a prewarm scope (same pattern as the reader's
   // renderContents) so SD-card font glyphs load from SD in one batch instead
@@ -759,6 +773,7 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   drawBody(fontId, body.x, body.y, currentPage);  // scan pass: records codepoints only
   scope.endScanAndPrewarm();
   drawBody(fontId, body.x, body.y, currentPage);
+  chunked_scrollbar::draw(renderer, scrollTrack(), currentPage, totalPages);
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : "", (currentPage > 0 ? "<" : ""),
                                             (currentPage + 1 < totalPages ? ">" : ""));

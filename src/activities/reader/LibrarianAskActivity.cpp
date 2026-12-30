@@ -30,6 +30,7 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/ClipSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/ChunkedScrollbar.h"
 #include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -278,9 +279,15 @@ Rect LibrarianAskActivity::answerArea() const {
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
   top += SETTINGS.screenMargin;
   left += SETTINGS.screenMargin;
-  right += SETTINGS.screenMargin;
+  right = std::max(right + SETTINGS.screenMargin, chunked_scrollbar::kWidth + 8);  // clear of the page bar
   return Rect{left, top, renderer.getScreenWidth() - left - right,
               renderer.getScreenHeight() - top - bottom - kAnswerCueH};
+}
+
+Rect LibrarianAskActivity::answerScrollTrack() const {
+  const Rect area = answerArea();
+  return Rect{renderer.getScreenWidth() - chunked_scrollbar::kWidth - 4, area.y, chunked_scrollbar::kWidth,
+              area.height};
 }
 
 int LibrarianAskActivity::answerLineHeight() const {
@@ -1267,7 +1274,11 @@ void LibrarianAskActivity::loop() {
     }
     int tx = 0, ty = 0;
     if (mappedInput.wasScreenTapped(tx, ty)) {
-      if (ty >= renderer.getScreenHeight() - kFollowUpTapH) {
+      const int chunk = chunked_scrollbar::pageAt(answerScrollTrack(), tx, ty, pageCount);
+      if (chunk >= 0) {
+        currentPage = chunk;
+        requestUpdate();
+      } else if (ty >= renderer.getScreenHeight() - kFollowUpTapH) {
         if (tx < renderer.getScreenWidth() / 2) {
           finish();
         } else {
@@ -1435,13 +1446,7 @@ void LibrarianAskActivity::drawAnswerPage() {
   };
   button(kSheetMargin, tr(STR_DONE));
   button(screenW - kSheetMargin - buttonW, "Follow up");
-  if (answerPages.size() > 1) {
-    char page[24];
-    std::snprintf(page, sizeof(page), "%d / %d", currentPage + 1, static_cast<int>(answerPages.size()));
-    const int w = renderer.getTextWidth(UI_10_FONT_ID, page);
-    renderer.drawText(UI_10_FONT_ID, (screenW - w) / 2, buttonY - renderer.getLineHeight(UI_10_FONT_ID) - 6, page,
-                      true);
-  }
+  chunked_scrollbar::draw(renderer, answerScrollTrack(), currentPage, static_cast<int>(answerPages.size()));
 }
 
 void LibrarianAskActivity::renderAnswer() {

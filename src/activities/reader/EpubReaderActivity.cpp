@@ -3674,6 +3674,14 @@ void EpubReaderActivity::handleOverlayInput() {
     if (moved) fastRedraw();
   };
 
+  // The page bar sits beside the rows: a tap on it jumps, swipes being unreliable on etched glass.
+  int tapX = 0, tapY = 0;
+  if (mappedInput.wasScreenTapped(tapX, tapY) && toolbarUi->jumpToTap(tapX, tapY)) {
+    panelCursorShown = false;
+    fastRedraw();
+    return;
+  }
+
   switch (routed.event) {
     case ReaderToolbarUi::Event::Dismiss:
       dismissPanel();
@@ -3688,13 +3696,6 @@ void EpubReaderActivity::handleOverlayInput() {
       return;
     }
     case ReaderToolbarUi::Event::Row:
-      // A tap on the right-edge strip pages the sheet instead (upper half =
-      // previous page, lower half = next): swipes are unreliable on etched
-      // glass, and a long contents list needs a fast way through.
-      if (routed.x >= renderer.getScreenWidth() - 44) {
-        pageList(routed.y >= renderer.getScreenHeight() - (renderer.getScreenHeight() * 62) / 200 ? 1 : -1);
-        return;
-      }
       panelIndex = routed.value;
       panelCursorShown = false;
       activateRow();

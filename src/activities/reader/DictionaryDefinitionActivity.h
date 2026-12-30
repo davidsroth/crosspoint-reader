@@ -59,6 +59,7 @@ class DictionaryDefinitionActivity final : public Activity {
     int height;
   };
 
+  Rect scrollTrack() const;
   BodyArea bodyArea() const;
 
   struct Definition {

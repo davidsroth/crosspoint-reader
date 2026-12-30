@@ -33,6 +33,8 @@ class Activity {
   // Last chance to queue activity-owned state before sleep events are drained.
   virtual void prepareForSleep() {}
   virtual void loop() {}
+  // A tap the screen wants for itself inside the top band that otherwise opens the light panel.
+  virtual bool claimsStatusBandTap(int, int) const { return false; }
 
   virtual void render(RenderLock&&) {}
 

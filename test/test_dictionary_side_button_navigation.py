@@ -122,8 +122,10 @@ int main() {
         SETTINGS.sideButtonFollowOrientation = sideFollow;
         for (int orientation = 0; orientation < 4; ++orientation) {
           renderer.orientation = static_cast<GfxRenderer::Orientation>(orientation);
-          const bool swapSide = sideSwaps[sideFollow][orientation];
-          const bool swapFront = (touch || frontFollow) &&
+          // Picco side buttons along the top: the lower one already goes forward, so nothing swaps it.
+          const bool above = picco && orientation == GfxRenderer::LandscapeCounterClockwise;
+          const bool swapSide = !above && sideSwaps[sideFollow][orientation];
+          const bool swapFront = !above && (touch || frontFollow) &&
               (orientation == GfxRenderer::PortraitInverted ||
                orientation == GfxRenderer::LandscapeCounterClockwise);
           for (uint8_t layout = 0; layout < 5; ++layout) {
@@ -148,10 +150,11 @@ int main() {
                 default: break;
               }
               // Picco side buttons below the screen: the upper (now right-hand) button goes forward.
-              if (picco && orientation == GfxRenderer::LandscapeClockwise &&
+              const bool below = picco && orientation == GfxRenderer::LandscapeClockwise;
+              if ((below || above) &&
                   (layout == CrossPointSettings::PREV_NEXT || layout == CrossPointSettings::NEXT_PREV)) {
-                sidePrev = down;
-                sideNext = up;
+                sidePrev = below ? down : up;
+                sideNext = below ? up : down;
               }
               const bool next = sideNext || physical == (swapFront ? HalGPIO::BTN_LEFT : HalGPIO::BTN_RIGHT);
               const bool prev = sidePrev || physical == (swapFront ? HalGPIO::BTN_RIGHT : HalGPIO::BTN_LEFT);

@@ -126,6 +126,7 @@ class HomeActivity final : public Activity {
   void onExit() override;
   bool followsRotation() const override;
   void loop() override;
+  bool claimsStatusBandTap(int x, int y) const override;
   void render(RenderLock&&) override;
   bool isHomeActivity() const override { return true; }
 };

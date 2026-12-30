@@ -5,6 +5,7 @@
 
 #include "components/UiAppHost.h"
 #include "components/lists/list.h"
+#include "components/themes/BaseTheme.h"
 
 class GfxRenderer;
 class MappedInputManager;
@@ -76,6 +77,8 @@ class ReaderToolbarUi : public UiAppHost {
   freeink::ui::ListNav& nav() { return nav_; }
   // Rows one page holds, measured after the first render.
   int visibleRows() const { return nav_.pageRows(); }
+  // A tap on the page bar moves the viewport to that page. False anywhere else.
+  bool jumpToTap(int x, int y);
 
  private:
   static void screenFn(UiScreen& screen, void* user);
@@ -84,6 +87,11 @@ class ReaderToolbarUi : public UiAppHost {
   void buildPanel(UiScreen& screen);
   void buildToolRow(UiScreen& screen, freeink::ui::LayoutAnchor anchor, int16_t sideInset);
 
+  int pageCount() const;
+  int shownPage() const;
+  Rect scrollTrack() const;
+
+  GfxRenderer& renderer_;
   Model model_;
   Routed pending_;
   freeink::ui::ListNav nav_;
@@ -98,5 +106,5 @@ class ReaderToolbarUi : public UiAppHost {
   // them off the stack (AGENTS.md: locals stay under 256 bytes).
   freeink::ui::ButtonProps stepProps_;
   freeink::ui::ListProps listProps_;
-  freeink::ui::Rect pageIndicatorRect_{};
+  freeink::ui::Rect listRect_{};
 };

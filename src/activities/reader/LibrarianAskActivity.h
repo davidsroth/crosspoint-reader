@@ -84,6 +84,7 @@ class LibrarianAskActivity final : public Activity {
   void leaveSheet();
   void drawSheet();
   void drawAnswerPage();
+  Rect answerScrollTrack() const;
   Rect answerArea() const;
   int answerLineHeight() const;
   int quoteHeight() const;

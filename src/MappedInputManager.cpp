@@ -164,11 +164,13 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
 
 bool MappedInputManager::isNavDirectionSwapped() const {
   const auto orientation = renderer.getOrientation();
+  if (sideButtonsAbove()) return false;
   return (gpio.hasTouch() || SETTINGS.frontButtonFollowOrientation) &&
          (orientation == GfxRenderer::PortraitInverted || orientation == GfxRenderer::LandscapeCounterClockwise);
 }
 
 bool MappedInputManager::areSidePageButtonsSwapped() const {
+  if (sideButtonsAbove()) return false;
   switch (renderer.getOrientation()) {
     case GfxRenderer::Portrait:
       return false;
@@ -181,8 +183,13 @@ bool MappedInputManager::areSidePageButtonsSwapped() const {
   return false;
 }
 
-// The Picco's two buttons are on the right edge in portrait. Turned so they are along the bottom, the upper one
-// (BTN_UP) is the right-hand one, and on every screen the right-hand button goes forward and down.
+// The Picco's two buttons are on the right edge in portrait. Turned either way sideways, Down goes forward on every
+// screen. With the buttons along the bottom the upper one (BTN_UP) is the right-hand one, so it takes that role there;
+// along the top the lower one already does, and nothing swaps it.
+bool MappedInputManager::sideButtonsAbove() const {
+  return BoardConfig::isPicco() && renderer.getOrientation() == GfxRenderer::LandscapeCounterClockwise;
+}
+
 bool MappedInputManager::sideButtonsBelow() const {
   return BoardConfig::isPicco() && renderer.getOrientation() == GfxRenderer::LandscapeClockwise;
 }
@@ -248,9 +255,9 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
       // Power button bypasses remapping.
       return (gpio.*fn)(HalGPIO::BTN_POWER);
     case Button::PageBack:
-      if (sideButtonsBelow() &&
+      if ((sideButtonsBelow() || sideButtonsAbove()) &&
           (sideLayout == CrossPointSettings::PREV_NEXT || sideLayout == CrossPointSettings::NEXT_PREV)) {
-        return (gpio.*fn)(HalGPIO::BTN_DOWN);
+        return (gpio.*fn)(sideButtonsBelow() ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP);
       }
       // Reader page navigation uses side buttons and can be swapped via settings.
       switch (sideLayout) {
@@ -266,9 +273,9 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
           return false;
       }
     case Button::PageForward:
-      if (sideButtonsBelow() &&
+      if ((sideButtonsBelow() || sideButtonsAbove()) &&
           (sideLayout == CrossPointSettings::PREV_NEXT || sideLayout == CrossPointSettings::NEXT_PREV)) {
-        return (gpio.*fn)(HalGPIO::BTN_UP);
+        return (gpio.*fn)(sideButtonsBelow() ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN);
       }
       // Reader page navigation uses side buttons and can be swapped via settings.
       switch (sideLayout) {

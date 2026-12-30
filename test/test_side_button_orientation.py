@@ -159,8 +159,10 @@ int main() {
           // Picco side buttons below the screen: the upper (now right-hand) button goes forward and down,
           // whatever the follow-orientation and PREV_NEXT/NEXT_PREV settings say.
           const bool below = picco && renderer.orientation == GfxRenderer::LandscapeClockwise;
-          const bool swapSide = expectedSideSwaps[side][orientation];
-          const bool swapNav = (touch || front) && (renderer.orientation == GfxRenderer::PortraitInverted ||
+          // Buttons along the top: the lower one already goes forward and down, so nothing swaps it.
+          const bool above = picco && renderer.orientation == GfxRenderer::LandscapeCounterClockwise;
+          const bool swapSide = !above && expectedSideSwaps[side][orientation];
+          const bool swapNav = !above && (touch || front) && (renderer.orientation == GfxRenderer::PortraitInverted ||
                                                    renderer.orientation == GfxRenderer::LandscapeCounterClockwise);
           assert(input.isNavDirectionSwapped() == swapNav);
           const char* previous = "previous";
@@ -195,9 +197,10 @@ int main() {
                 case CrossPointSettings::PREV_PREV: prev = up || down; break;
                 default: break;
               }
-              if (below && (layout == CrossPointSettings::PREV_NEXT || layout == CrossPointSettings::NEXT_PREV)) {
-                prev = down;
-                next = up;
+              if ((below || above) &&
+                  (layout == CrossPointSettings::PREV_NEXT || layout == CrossPointSettings::NEXT_PREV)) {
+                prev = below ? down : up;
+                next = below ? up : down;
               }
               const bool goesUp = below ? down : up;
               const bool goesDown = below ? up : down;

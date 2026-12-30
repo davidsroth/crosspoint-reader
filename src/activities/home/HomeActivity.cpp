@@ -77,13 +77,17 @@ int homeCoverTop(const Rect& content, int pageHeight, const ThemeMetrics& metric
   return heroVisualBottom + std::max(0, gapSpace / 2);
 }
 
-// Landscape, left to right: the clock, the current book large, and an icon rail on the right edge. The clock is
-// centred in the space left of the book, and the book keeps the same distance from the rail as the clock's text.
+// Landscape, left to right: the clock, the four latest books in a 2x2 grid, and an icon rail on the right edge. The
+// clock is centred in the space left of the grid.
 constexpr int kRailW = 80;
 constexpr int kStatusBandH = 44;  // ActivityManager opens the light panel on taps up here
-constexpr int kBookRailGap = 66;
-constexpr int kBookW = 246;
-constexpr int kBookH = 410;
+constexpr int kBookRailGap = 32;
+constexpr int kBookW = 122;
+constexpr int kBookH = 204;
+constexpr int kBookGap = 20;  // leaves room for the selection ring between cards
+constexpr int kGridBooks = 4;
+constexpr int kGridW = 2 * kBookW + kBookGap;
+constexpr int kGridH = 2 * kBookH + kBookGap;
 
 struct LandscapeHome {
   Rect clock;
@@ -93,14 +97,16 @@ struct LandscapeHome {
 
 LandscapeHome landscapeHome(const Rect& content) {
   const int railX = content.x + content.width - kRailW;
-  const int bookLeft = railX - kBookRailGap - kBookW;
+  const int bookLeft = railX - kBookRailGap - kGridW;
   return {Rect{content.x, content.y, bookLeft - content.x, content.height},
-          Rect{bookLeft, content.y, kBookW, content.height},
+          Rect{bookLeft, content.y, kGridW, content.height},
           Rect{railX, content.y + kStatusBandH, kRailW, content.height - kStatusBandH}};
 }
 
-Rect landscapeBookRect(const Rect& area) {
-  return Rect{area.x + (area.width - kBookW) / 2, area.y + (area.height - kBookH) / 2 + 2, kBookW, kBookH};
+// Book `index` in reading order: left to right, then down.
+Rect landscapeBookRect(const Rect& area, int index) {
+  return Rect{area.x + (area.width - kGridW) / 2 + (index % 2) * (kBookW + kBookGap),
+              area.y + (area.height - kGridH) / 2 + (index / 2) * (kBookH + kBookGap), kBookW, kBookH};
 }
 
 Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
@@ -431,7 +437,7 @@ void HomeActivity::onEnter() {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "OOM: cover grid UI; using standard home");
   }
-  loadRecentBooks(coverGridUi ? CoverGridHomeUi::MAX_BOOKS : landscape ? 1 : metrics.homeRecentBooksCount);
+  loadRecentBooks(coverGridUi ? CoverGridHomeUi::MAX_BOOKS : landscape ? kGridBooks : metrics.homeRecentBooksCount);
   hasContinueReading = !recentBooks.empty();
   if (coverGridUi) {
     fillCoverGridFromLibrary();
@@ -891,16 +897,17 @@ void HomeActivity::loop() {
 
   if (landscape) {
     const int books = static_cast<int>(recentBooks.size());
-    if (books > 0) {
-      const Rect r = landscapeBookRect(side.books);
+    for (int i = 0; i < books; ++i) {
+      const Rect r = landscapeBookRect(side.books, i);
       int col = -1;
       const auto touch = mappedInput.colTouch(col, r.x, r.width, 1, r.y, r.y + r.height, r.width);
+      if (touch == MappedInputManager::RowTouch::None) continue;
       if (touch == MappedInputManager::RowTouch::Tap) {
-        selectorIndex = 0;
+        selectorIndex = i;
         haptic_feedback::touchAction();
         activateSelection();
       }
-      if (touch != MappedInputManager::RowTouch::None) return;
+      return;
     }
     const int items = menuCount - books;
     int row = -1;
@@ -1119,6 +1126,16 @@ std::vector<UIIcon> HomeActivity::menuIcons() const {
   return icons;
 }
 
+bool HomeActivity::claimsStatusBandTap(const int x, const int y) const {
+  if (!landscape) return false;
+  const Rect area = landscapeHome(UITheme::getInstance().getContentArea(renderer)).books;
+  for (int i = 0; i < static_cast<int>(recentBooks.size()); ++i) {
+    const Rect r = landscapeBookRect(area, i);
+    if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return true;
+  }
+  return false;
+}
+
 void HomeActivity::drawLandscapeBook(const Rect& area) {
   if (recentBooks.empty()) {
     const char* message = tr(STR_NO_OPEN_BOOK);
@@ -1126,19 +1143,21 @@ void HomeActivity::drawLandscapeBook(const Rect& area) {
                       area.y + area.height / 2 - 12, message, true);
     return;
   }
-  const RecentBook& book = recentBooks.front();
-  const Rect r = landscapeBookRect(area);
-  bool drawn = false;
-  if (!book.coverBmpPath.empty()) {
-    HalFile file;
-    if (Storage.openFileForRead("HOME", UITheme::getCoverThumbPath(book.coverBmpPath, kBookH), file)) {
-      Bitmap bitmap(file);
-      if (bitmap.parseHeaders() == BmpReaderError::Ok) drawn = BaseTheme::drawCoverThumbFill(renderer, bitmap, r);
+  for (int i = 0; i < static_cast<int>(recentBooks.size()); ++i) {
+    const RecentBook& book = recentBooks[i];
+    const Rect r = landscapeBookRect(area, i);
+    bool drawn = false;
+    if (!book.coverBmpPath.empty()) {
+      HalFile file;
+      if (Storage.openFileForRead("HOME", UITheme::getCoverThumbPath(book.coverBmpPath, kBookH), file)) {
+        Bitmap bitmap(file);
+        if (bitmap.parseHeaders() == BmpReaderError::Ok) drawn = BaseTheme::drawCoverThumbFill(renderer, bitmap, r);
+      }
     }
+    drawn = drawn || book_card::article(renderer, r, book.path, book.title, book.author);
+    book_card::finish(renderer, r, drawn, book.title, book.author, loadBookProgress(book.path));
+    if (selectorIndex == i) renderer.drawRect(r.x - 7, r.y - 7, r.width + 14, r.height + 14, 6, true);
   }
-  drawn = drawn || book_card::article(renderer, r, book.path, book.title, book.author);
-  book_card::finish(renderer, r, drawn, book.title, book.author, loadBookProgress(book.path));
-  if (selectorIndex == 0) renderer.drawRect(r.x - 7, r.y - 7, r.width + 14, r.height + 14, 6, true);
 }
 
 void HomeActivity::onRecentBookSelected(const std::string& path) { activityManager.goToReader(path); }

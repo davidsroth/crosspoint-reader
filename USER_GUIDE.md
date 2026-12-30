@@ -120,7 +120,7 @@ Tap the weather strip to refresh it. Readings too old to trust are replaced by *
 
 On BOOX Picco, Home also has **Articles**, which lists saved web articles from `/Readeck/` and `/articles/`.
 
-On BOOX Picco, Home (Lyra themes), the Library, Articles and the lock screen have landscape layouts.
+On BOOX Picco, Home (Lyra themes), the Library, Articles and the lock screen have landscape layouts. Landscape Home shows the four most recently opened books in a 2x2 grid; tap one to open it.
 
 ### 3.2 Reading Mode
 
@@ -340,7 +340,7 @@ Side buttons, and Taps and gestures where supported by the device. See the
 - **Layout (reader only)**: Swap the order of the up and down side buttons from "Prev/Next" (default) to "Next/Prev". You can also disable them entirely. This change is only in effect when reading.
 
 - **Orient Front Buttons**: Make front-button directions follow the reading orientation. Available on devices without touch.
-- **Orient Side Buttons**: Available on all supported devices with side page buttons, including touch and button-only devices. Reverse the reader's selected **Layout (reader only)** in both landscape modes when enabled. Normal portrait always keeps the selected layout, and upside-down portrait always reverses it, whether this option is on or off. Layouts that give both buttons the same action, or disable them, are unchanged. This option is off by default, including when upgrading from a version without it. Existing saved choices are preserved. On BOOX Picco held with the side buttons along the bottom, the right-hand button always goes forward, whatever **Layout (reader only)** and this option say (layouts that give both buttons the same action, or disable them, still apply).
+- **Orient Side Buttons**: Available on all supported devices with side page buttons, including touch and button-only devices. Reverse the reader's selected **Layout (reader only)** in both landscape modes when enabled. Normal portrait always keeps the selected layout, and upside-down portrait always reverses it, whether this option is on or off. Layouts that give both buttons the same action, or disable them, are unchanged. This option is off by default, including when upgrading from a version without it. Existing saved choices are preserved. On BOOX Picco held sideways either way, Down always goes forward and Up back, whatever **Layout (reader only)** and this option say (layouts that give both buttons the same action, or disable them, still apply).
 
 - **Page turn long press**: Set the action for a long press of a page-turn button.
   Open **Settings → Controls → Front buttons** or **Settings → Controls → Side buttons** on supported devices.

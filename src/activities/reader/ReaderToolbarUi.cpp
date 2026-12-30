@@ -9,6 +9,7 @@
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "components/ChunkedScrollbar.h"
 #include "components/UITheme.h"
 #include "components/icons/readerToolbarIcons.h"
 
@@ -42,7 +43,7 @@ constexpr int kPanelHeightMaxPercent = 72;
 constexpr int kLandscapePanelHeightPercent = 88;
 }  // namespace
 
-ReaderToolbarUi::ReaderToolbarUi(GfxRenderer& renderer) : UiAppHost(renderer) {}
+ReaderToolbarUi::ReaderToolbarUi(GfxRenderer& renderer) : UiAppHost(renderer), renderer_(renderer) {}
 
 void ReaderToolbarUi::begin() {
   resetUi();
@@ -60,6 +61,30 @@ void ReaderToolbarUi::render() {
   // advances the viewport after layout and asks for a rebuild. Converges (top
   // only moves forward toward the selection); the bound is a backstop.
   for (int pass = 0; pass < 3 && nav_.consumeRebuildNeeded(); ++pass) renderUi();
+  if (model_.panel) chunked_scrollbar::draw(renderer_, scrollTrack(), shownPage(), pageCount());
+}
+
+int ReaderToolbarUi::pageCount() const {
+  const int rows = nav_.pageRows();
+  return rows > 0 ? (std::max(0, model_.itemCount) + rows - 1) / rows : 0;
+}
+
+// The viewport stops at count - rows so the last page stays full; a partly advanced top is already the next page.
+int ReaderToolbarUi::shownPage() const {
+  const int rows = nav_.pageRows();
+  return rows > 0 ? std::min(pageCount() - 1, (nav_.top + rows - 1) / rows) : 0;
+}
+
+Rect ReaderToolbarUi::scrollTrack() const {
+  return Rect{listRect_.x + listRect_.width - chunked_scrollbar::kWidth - 4, listRect_.y, chunked_scrollbar::kWidth,
+              listRect_.height};
+}
+
+bool ReaderToolbarUi::jumpToTap(const int x, const int y) {
+  const int chunk = chunked_scrollbar::pageAt(scrollTrack(), x, y, pageCount());
+  if (chunk < 0) return false;
+  nav_.top = std::max(0, std::min(chunk * nav_.pageRows(), model_.itemCount - nav_.pageRows()));
+  return true;
 }
 
 ReaderToolbarUi::Routed ReaderToolbarUi::route(const MappedInputManager& input) {
@@ -251,15 +276,13 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
   // scroll track must reach the sheet's edge like a full-screen list's does.
   // The title insets itself; the rows inset via rowInset below.
 
-  // Title line: panel name left, page position right when the list spans pages.
+  // Title line.
   {
     fui::TextStyle titleStyle = tokens.titleText;
     titleStyle.bold = true;
     const fui::Rect line =
         screen.takeTop(titleH, tokens.spaceMd).inset(fui::Insets{0, tokens.spaceLg, 0, tokens.spaceLg});
     screen.target().text(line, model_.panelTitle, titleStyle);
-    // Filled in below once the viewport is known; reserve the rect now.
-    pageIndicatorRect_ = line;
   }
 
   // Switcher row along the sheet's bottom edge; the list takes what is left.
@@ -282,6 +305,7 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
   // panel edge (theme bezel inset included) exactly like a full-screen list.
   // rowInset pulls the rows back to the title's spaceLg alignment.
   listProps_.rowInset = tokens.spaceLg;
+  listProps_.scrollIndicator = false;  // the chunked page bar stands in for it
   const fui::Rect listRect = screen.body();
   const int count = std::max(0, model_.itemCount);
   // The nav owns selection + viewport (same fui::ListNav idiom as the list
@@ -318,17 +342,6 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
     screen.list(listProps_);
   }
 
-  const int pageRows = nav_.pageRows();
-  const int totalPages = pageRows > 0 ? (count + pageRows - 1) / pageRows : 0;
-  if (totalPages > 1) {
-    char buf[16];
-    // The viewport stops at count - pageRows so the last page stays full; a
-    // partly-advanced top is already the next page (7 rows, 5 per page: top 2
-    // is page 2/2, not 1/2).
-    const int page = std::min(totalPages, (nav_.top + pageRows - 1) / pageRows + 1);
-    snprintf(buf, sizeof(buf), "%d/%d", page, totalPages);
-    fui::TextStyle pageStyle = tokens.smallText;
-    pageStyle.align = fui::TextAlign::Right;
-    screen.target().text(pageIndicatorRect_, buf, pageStyle);
-  }
+  // Where the page bar goes; render() draws it once the layout has settled.
+  listRect_ = listRect;
 }
