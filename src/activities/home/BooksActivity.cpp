@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <Epub/converters/ImageDecoderFactory.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <LibraryBuilder.h>
@@ -41,9 +42,18 @@ constexpr char FINISHED_FILE[] = "/.crosspoint/finished.json";
 
 std::string finishedKey(const std::string& id, const std::string& path) { return id.empty() ? path : id; }
 
-std::string destination(const std::string& author, const std::string& title) {
-  const char* folder = SETTINGS.opdsDownloadFolder;
-  if (folder[0] != '\0' && !Storage.exists(folder) && !Storage.mkdir(folder)) folder = "";
+// Where downloads go, made if need be. Ask once for a whole shelf: each call reads the card.
+// Normalised here too: the web settings page stores what was typed, and the index spells paths from the root.
+std::string destinationFolder() {
+  std::string folder = SETTINGS.opdsDownloadFolder;
+  while (!folder.empty() && folder.back() == '/') folder.pop_back();
+  if (!folder.empty() && folder.front() != '/') folder.insert(folder.begin(), '/');
+  if (!folder.empty() && !Storage.exists(folder.c_str()) && !Storage.mkdir(folder.c_str())) folder.clear();
+  return folder;
+}
+
+std::string destination(const std::string& author, const std::string& title,
+                        const std::string& folder = destinationFolder()) {
   std::string path = folder;
   path += '/';
   path += opdsBookFilename(author, title, static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat));
@@ -61,6 +71,14 @@ std::string coverPath(const std::string& id) { return std::string(COVER_DIR) + "
 std::string lower(std::string text) {
   for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return text;
+}
+// FNV-1a of a path, lower case as the card ignores case: a shelf of whole paths would not fit the heap.
+uint64_t pathKey(const std::string& path) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (const char c : path) {
+    hash = (hash ^ static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(c)))) * 1099511628211ULL;
+  }
+  return hash;
 }
 std::string titleKey(const std::string& title) {
   const std::string key = lower(title);
@@ -173,16 +191,32 @@ void BooksActivity::loadShelf() {
   }
 }
 
+// Without the index, ask the card about each download.
+void BooksActivity::markDownloads() {
+  const std::string folder = destinationFolder();
+  for (auto& book : books) {
+    const std::string dest = destination(book.author, book.title, folder);
+    book.ownFile = Storage.exists(dest.c_str());
+    book.path = book.ownFile ? dest : "";
+    book.progress = -1;
+  }
+}
+
 // Matches server books to files by download path, then by title and author.
 void BooksActivity::findOnCard() {
   std::vector<std::string> keys;  // one per server book
   keys.reserve(books.size());
-  for (auto& book : books) {
-    const std::string dest = destination(book.author, book.title);
-    book.ownFile = Storage.exists(dest.c_str());
-    book.path = book.ownFile ? dest : "";
+  std::vector<std::pair<uint64_t, uint16_t>> downloads;  // download path, server book
+  downloads.reserve(books.size());
+  const std::string folder = destinationFolder();
+  for (size_t i = 0; i < books.size(); ++i) {
+    Book& book = books[i];
+    book.ownFile = false;
+    book.path.clear();
     keys.push_back(matchKey(book.title, book.author));
+    downloads.emplace_back(pathKey(destination(book.author, book.title, folder)), static_cast<uint16_t>(i));
   }
+  std::sort(downloads.begin(), downloads.end());
 
   struct Reader {
     library::LibraryIndexFile index;
@@ -191,7 +225,7 @@ void BooksActivity::findOnCard() {
   auto reader = makeUniqueNoThrow<Reader>();
   if (!reader) {
     LOG_ERR("BOOKS", "OOM: library index");
-    return;
+    return markDownloads();
   }
   auto& index = reader->index;
   if (library::isLibraryIndexDirty() || !index.open(library::libraryIndexPath())) {
@@ -201,30 +235,51 @@ void BooksActivity::findOnCard() {
     if (!library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0) ||
         !index.open(library::libraryIndexPath())) {
       LOG_ERR("BOOKS", "Cannot read the library");
-      return;
+      return markDownloads();
     }
   }
-  std::vector<Book> local;
+  std::vector<uint16_t> unclaimed;  // index rows that are not a download
+  unclaimed.reserve(index.bookCount());
   std::string path, title, author;
+  const std::string folderPrefix = lower(folder + "/");
+  bool folderIndexed = false;
+  // Downloads are claimed by path first, so another copy's title match cannot take one. A download needs no title.
   for (uint16_t row = 0; row < index.bookCount(); ++row) {
-    if (!index.readRecord(index.ordinalForRow(library::SortOrder::RecentDesc, row), reader->record) ||
-        !index.readPath(reader->record, path) || !index.readTitle(reader->record, title))
+    const uint16_t ordinal = index.ordinalForRow(library::SortOrder::RecentDesc, row);
+    if (!index.readRecord(ordinal, reader->record) || !index.readPath(reader->record, path)) continue;
+    folderIndexed = folderIndexed || lower(path.substr(0, folderPrefix.size())) == folderPrefix;
+    const uint64_t wanted = pathKey(path);
+    auto found = std::lower_bound(downloads.begin(), downloads.end(), std::make_pair(wanted, uint16_t{0}));
+    if (found == downloads.end() || found->first != wanted) {
+      unclaimed.push_back(ordinal);
+      continue;
+    }
+    for (; found != downloads.end() && found->first == wanted; ++found) {
+      Book& book = books[found->second];
+      // The path download() opened, not the card's spelling: the reading position is filed under it.
+      book.path = destination(book.author, book.title, folder);
+      book.ownFile = true;
+    }
+  }
+  // A download folder the library does not walk: only the card can say.
+  if (!folderIndexed) markDownloads();
+  // The rest match a server book by title and author, or stand on their own.
+  std::vector<Book> local;
+  for (const uint16_t ordinal : unclaimed) {
+    if (!index.readRecord(ordinal, reader->record) || !index.readPath(reader->record, path) ||
+        !index.readTitle(reader->record, title))
       continue;
     if (!index.readAuthor(reader->record, author)) author.clear();
-    // The download path first, so another copy's title match cannot take it.
-    auto owner = std::find_if(books.begin(), books.end(), [&path](const Book& book) { return book.path == path; });
-    if (owner == books.end()) {
-      const std::string key = matchKey(title, author);
-      for (size_t i = 0; !key.empty() && i < keys.size(); ++i) {
-        if (!books[i].path.empty() || keys[i] != key) continue;
-        owner = books.begin() + i;
-        owner->path = path;
-        break;
-      }
+    if (std::any_of(books.begin(), books.end(), [&path](const Book& book) { return book.path == path; })) continue;
+    const std::string key = matchKey(title, author);
+    size_t i = 0;
+    while (i < keys.size() && (key.empty() || !books[i].path.empty() || keys[i] != key)) ++i;
+    if (i < keys.size()) {
+      books[i].path = path;
+      continue;
     }
     // Articles have their own screen.
-    if (owner != books.end() || articleThumb::isArticle(path)) continue;
-    if (books.size() + local.size() >= MAX_BOOKS) continue;
+    if (articleThumb::isArticle(path) || books.size() + local.size() >= MAX_BOOKS) continue;
     Book book;
     book.title = title;
     book.author = author;
@@ -236,13 +291,20 @@ void BooksActivity::findOnCard() {
   JsonDocument marked;
   const String raw = Storage.readFile(FINISHED_FILE);
   if (!raw.isEmpty() && deserializeJson(marked, raw.c_str()) != DeserializationError::Ok) marked.clear();
+  // Progress is read as a book comes on screen: for a whole shelf it took seconds.
   for (auto& book : books) {
-    book.progress = book.path.empty() ? -1 : loadBookProgress(book.path);
-    book.finished = book.progress >= 100;
+    book.progress = PROGRESS_UNREAD;
+    book.finished = false;
     for (const JsonVariantConst key : marked.as<JsonArrayConst>()) {
       if (finishedKey(book.id, book.path) == (key | "")) book.finished = true;
     }
   }
+}
+
+void BooksActivity::loadProgress(Book& book) {
+  if (book.progress != PROGRESS_UNREAD) return;
+  book.progress = book.path.empty() ? -1 : loadBookProgress(book.path);
+  if (book.progress >= 100) book.finished = true;
 }
 
 // Recent: opened books first, then the server's order, which is newest added first.
@@ -409,9 +471,13 @@ Rect BooksActivity::backArea() const {
 }
 
 void BooksActivity::reload() {
+  const unsigned long start = millis();
   loadShelf();
   findOnCard();
   applySort();
+  // Read over serial to benchmark the Library.
+  LOG_INF("BOOKS", "load: %lu ms, %zu books, min free heap %zu", millis() - start, books.size(),
+          HalMemory::getInternalHeap().minFreeBytes);
 }
 
 void BooksActivity::refilter() {
@@ -881,6 +947,7 @@ void BooksActivity::drawCover(const Book& book, const Rect& r) const {
 }
 
 void BooksActivity::render(RenderLock&&) {
+  const unsigned long drawStart = millis();
   renderer.clearScreen();
   std::string heading = "< library";
   if (inFolder()) {
@@ -931,6 +998,7 @@ void BooksActivity::render(RenderLock&&) {
       drawFolder(folders[position], r);
       continue;
     }
+    loadProgress(books[order[position]]);
     drawCover(books[order[position]], r);
   }
   if (itemCount() == 0) {
@@ -949,17 +1017,16 @@ void BooksActivity::render(RenderLock&&) {
       separate_key::drawOutline(renderer, r, false);
       separate_key::drawLabel(renderer, r, i == 0 ? "previous" : "next");
     }
-    // Where you are sits between them, as text: it is not a key.
-    char pages[24];
-    std::snprintf(pages, sizeof(pages), "%d / %d", page + 1, pageCount());
+    // Status sits between them, as text: it is not a key.
     const Rect middle = key(1);
-    const char* note = status.empty() ? pages : status.c_str();
-    const int noteFont = status.empty() ? UI_12_FONT_ID : SMALL_FONT_ID;
-    renderer.drawText(noteFont, middle.x + (middle.width - renderer.getTextWidth(noteFont, note)) / 2,
-                      middle.y + (middle.height - renderer.getLineHeight(noteFont)) / 2, note, true);
+    renderer.drawText(SMALL_FONT_ID,
+                      middle.x + (middle.width - renderer.getTextWidth(SMALL_FONT_ID, status.c_str())) / 2,
+                      middle.y + (middle.height - renderer.getLineHeight(SMALL_FONT_ID)) / 2, status.c_str(), true);
   } else if (!status.empty()) {
     renderer.drawText(SMALL_FONT_ID, backArea().x, renderer.getScreenHeight() - 28, status.c_str(), true);
   }
   if (menuBook >= 0) drawMenu();
+  const unsigned long drawn = millis();
   renderer.displayBuffer();
+  LOG_INF("BOOKS", "page: draw %lu ms, refresh %lu ms", drawn - drawStart, millis() - drawn);
 }

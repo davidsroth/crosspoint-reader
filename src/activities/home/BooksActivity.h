@@ -25,8 +25,8 @@ class BooksActivity final : public Activity {
   struct Book {
     std::string id, title, author, path;  // id is empty for a book only on the card, path until it is on it
     uint32_t art = 0;
-    bool cover = false;  // the server has a thumbnail
-    int progress = -1;
+    bool cover = false;     // the server has a thumbnail
+    int progress = -1;      // PROGRESS_UNREAD until the book has been on screen
     bool ownFile = false;   // path is where this server book downloads to, not a title and author match
     bool finished = false;  // marked by hand, or read to the end
   };
@@ -34,6 +34,7 @@ class BooksActivity final : public Activity {
   enum class Pending : uint8_t { None, Refresh, Download, Covers, Delete };
   enum class Action : uint8_t { Finish, Remove, Art, Delete };
   static constexpr size_t MAX_BOOKS = 600;
+  static constexpr int PROGRESS_UNREAD = -2;
 
   struct Folder {
     std::string key, name;
@@ -56,6 +57,8 @@ class BooksActivity final : public Activity {
   void drawFolder(const Folder& folder, const Rect& r) const;
   void closeFolder();
   void findOnCard();
+  void markDownloads();
+  void loadProgress(Book& book);
   void applySort();
   void showPage(int page);
   void start(Pending what);
