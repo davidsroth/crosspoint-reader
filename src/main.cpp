@@ -16,6 +16,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <TrustedTime.h>
 #include <VectorFontSupport.h>
@@ -60,6 +61,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
+#include "components/icons/hiResIcons.h"
 #include "fontIds.h"
 #include "network/BleCompanion.h"
 #include "network/CrossPointWebServer.h"
@@ -67,6 +69,7 @@
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
 #include "util/DictionaryRegistry.h"
+#include "util/Gray16Tuning.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SlideSwitch.h"
@@ -132,6 +135,24 @@ EpdFontFamily notosans18FontFamily(18, &notosans18RegularFont, &notosans18BoldFo
 
 #endif  // OMIT_FONTS
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <builtinFonts/ubuntu_12_regular_2bit.h>
+#include <builtinFonts/ubuntu_15_bold_2bit.h>
+#include <builtinFonts/ubuntu_15_regular_2bit.h>
+#include <builtinFonts/ubuntu_18_bold_2bit.h>
+#include <builtinFonts/ubuntu_18_regular_2bit.h>
+
+EpdFont smallFont(&ubuntu_12_regular_2bit);
+EpdFontFamily smallFontFamily(12, &smallFont);
+
+EpdFont ui10RegularFont(&ubuntu_15_regular_2bit);
+EpdFont ui10BoldFont(&ubuntu_15_bold_2bit);
+EpdFontFamily ui10FontFamily(15, &ui10RegularFont, &ui10BoldFont);
+
+EpdFont ui12RegularFont(&ubuntu_18_regular_2bit);
+EpdFont ui12BoldFont(&ubuntu_18_bold_2bit);
+EpdFontFamily ui12FontFamily(18, &ui12RegularFont, &ui12BoldFont);
+#else
 EpdFont smallFont(&ubuntu_8_regular);
 EpdFontFamily smallFontFamily(8, &smallFont);
 
@@ -142,6 +163,7 @@ EpdFontFamily ui10FontFamily(10, &ui10RegularFont, &ui10BoldFont);
 EpdFont ui12RegularFont(&ubuntu_12_regular);
 EpdFont ui12BoldFont(&ubuntu_12_bold);
 EpdFontFamily ui12FontFamily(12, &ui12RegularFont, &ui12BoldFont);
+#endif
 
 // Definitions for SilentRestart.h. RTC_NOINIT survives ESP.restart() but not power loss.
 RTC_NOINIT_ATTR uint32_t silentRebootMagic;
@@ -273,8 +295,8 @@ void handleSlideSwitch() {
   appliedOn = on;
   // Always keep IMU auto-rotate in sync with the active slide-switch binding:
   // Rotation Lock binds auto-rotate to !switch; any other binding re-enables auto-rotate.
-  halTiltSensor.setAutoRotateEnabled(SETTINGS.slideSwitchAction == CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK ? !on
-                                                                                                                  : true);
+  halTiltSensor.setAutoRotateEnabled(
+      SETTINGS.slideSwitchAction == CrossPointSettings::SLIDE_SWITCH_ROTATION_LOCK ? !on : true);
   switch (SETTINGS.slideSwitchAction) {
     case CrossPointSettings::SLIDE_SWITCH_NIGHT_MODE:
       if ((SETTINGS.screenInverted != 0) == on) return;
@@ -581,8 +603,61 @@ static bool holdSleepWhileUsbPowered() {
 #endif
 
 // Enter deep sleep mode
+#if FREEINK_DEVICE_PAPERS3
+// The side button cuts chip power for an instant instead of reaching a GPIO,
+// so a click while running looks like a cold boot. This flash record tells the
+// two apart: it stays non-zero unless the last session ended in a clean sleep.
+enum class RunState : uint8_t { Asleep = 0, Running = 1, Reading = 2 };
+
+RunState loadRunState() {
+  Preferences prefs;
+  if (!prefs.begin("cprun", true)) return RunState::Asleep;
+  const uint8_t raw = prefs.getUChar("state", 0);
+  prefs.end();
+  return raw <= static_cast<uint8_t>(RunState::Reading) ? static_cast<RunState>(raw) : RunState::Asleep;
+}
+
+// Returns false when the record could not be written; the next call retries.
+bool noteRunState(const RunState state) {
+  static uint8_t stored = 0xFF;
+  if (stored == static_cast<uint8_t>(state)) return true;
+  Preferences prefs;
+  if (!prefs.begin("cprun", false)) return false;
+  const bool written = prefs.putUChar("state", static_cast<uint8_t>(state)) != 0;
+  prefs.end();
+  if (written) stored = static_cast<uint8_t>(state);
+  return written;
+}
+
+// Quick Resume and the transparent sleep screens draw over the page on screen.
+// A click cuts power and loses the framebuffer, so paint the page again first.
+// Outside a book the last screen is not recorded; Home stands in for it.
+void repaintForClickSleep() {
+  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+    return;
+  }
+  if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) {
+    // Cleared in RAM only while the reader opens, so another power cut or a
+    // failed paint does not forget the book. The panel shows this page: refresh fast.
+    const auto path = std::exchange(APP_STATE.openEpubPath, {});
+    activityManager.goToReader(path, true);
+    activityManager.requestUpdateAndWait();
+    APP_STATE.openEpubPath = path;
+  } else {
+    activityManager.goHome();
+    activityManager.requestUpdateAndWait();
+    activityManager.requestUpdateAndWait();  // the first paint can leave the cover-loading popup up
+  }
+}
+#endif
+
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+#if FREEINK_DEVICE_PAPERS3
+  noteRunState(RunState::Asleep);
+#endif
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
@@ -611,20 +686,11 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   APP_STATE.saveToFile();
 
-  // Picco: snapshot the current reader page framebuffer *before* goToSleep()
-  // overwrites it with the lock screen, so wake can blast the page straight
-  // onto glass (~0.5 s) while touch + EPUB load silently behind the waveform.
-  const bool piccoSavedReaderWakeFrame =
-      BoardConfig::isPicco() && APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty();
-  if (piccoSavedReaderWakeFrame) {
-    saveSleepFrameBuffer();
-  }
+  const bool canSaveSleepFrame = activityManager.goToSleep(fromTimeout);
 
-  activityManager.goToSleep(fromTimeout);
-
-  if (isQuickResumeSleep) {
+  if (canSaveSleepFrame && isQuickResumeSleep) {
     saveSleepFrameBuffer();
-  } else if (!piccoSavedReaderWakeFrame && Storage.exists(SLEEP_FRAME_FILE)) {
+  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
     // A stale Quick Resume frame must not replace the selected sleep screen during wake.
     Storage.remove(SLEEP_FRAME_FILE);
   }
@@ -659,9 +725,9 @@ void enterDeepSleep(bool fromTimeout = false) {
     APP_STATE.showBootScreen = true;
     APP_STATE.saveToFile();
     if (Storage.exists(SLEEP_FRAME_FILE)) Storage.remove(SLEEP_FRAME_FILE);
-    const bool restoreLightOn =
-        slideSwitchOwnsLight() ? gpio.isToggleSwitchOn()
-                               : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
+    const bool restoreLightOn = slideSwitchOwnsLight()
+                                    ? gpio.isToggleSwitchOn()
+                                    : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
     Frontlight.setOn(restoreLightOn);
     bleturner::begin(pageturner::host, SETTINGS.ble);
     bleCompanion.begin();
@@ -692,8 +758,6 @@ void enterDeepSleep(bool fromTimeout = false) {
 #include <ulp_common.h>
 #endif
 
-static bool s_piccoDisplayBegunEarly = false;
-
 void setupDisplayAndFonts(bool seamless = false) {
 #if !FREEINK_MCU_C3
   // C3 resolves its controller in HalGPIO::begin() before SPI claims the
@@ -708,10 +772,12 @@ void setupDisplayAndFonts(bool seamless = false) {
   }
 #endif
 
-  if (!s_piccoDisplayBegunEarly) {
-    display.begin(seamless);
+  display.begin(seamless);
+  {
+    uint8_t levels[4];
+    display.imageGrayLevels(levels);
+    setPanelGrayLevels(levels);
   }
-  s_piccoDisplayBegunEarly = false;
   renderer.begin();
   activityManager.begin();
   LOG_DBG("MAIN", "Display initialized");
@@ -728,6 +794,9 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
   renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
 #endif  // OMIT_FONTS
+#if CROSSPOINT_HIRES_UI_ICONS
+  renderer.setHiResIcons(kHiResIcons, sizeof(kHiResIcons) / sizeof(kHiResIcons[0]));
+#endif
   renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
@@ -739,6 +808,16 @@ void setupDisplayAndFonts(bool seamless = false) {
 
 void setup() {
   BoardConfig::holdPowerRails();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // A deep-sleep wake is the power-off fallback (the Plus's only deep sleep),
+  // woken by the expander's INT, which any key or the accelerometer can pull.
+  // Unless the power key is held, sleep again now: before the rest of setup, so
+  // a short press is still down, and without repeating the power-off pulses.
+  if (BoardConfig::isMetalioEInk4Plus() && esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+      !freeink::metalioplus::powerKeyHeld()) {
+    powerManager.sleepOnExpanderKey();
+  }
+#endif
 
   // Picco: sample power-button double-click / hold wake BEFORE gpio.begin(),
   // because beginTma525c() blocks ~300-600 ms resetting the touch controller
@@ -759,9 +838,8 @@ void setup() {
   // If woken by ULP, the coprocessor already verified the double-click or hold
   // at 100 Hz during deep sleep — boot immediately with zero wait!
   // Fallback EXT1 path kept if ULP fallback was ever used.
-  if (esp_reset_reason() == ESP_RST_DEEPSLEEP &&
-      (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ||
-       esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)) {
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP && (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ||
+                                                  esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1)) {
     const int pwrPin = BoardConfig::ACTIVE.input.power;
     if (pwrPin >= 0) {
       pinMode(pwrPin, INPUT_PULLUP);
@@ -844,7 +922,7 @@ void setup() {
   const unsigned long tWakeDone = millis();
   // Picco: defer the ~190 ms TMA525C touch controller reset so it overlaps
   // completely with the first non-blocking e-ink wake waveform.
-  gpio.begin(/*deferTouch=*/BoardConfig::isPicco());
+  gpio.begin();
   const unsigned long tGpioDone = millis();
   powerManager.begin();
 
@@ -858,15 +936,30 @@ void setup() {
     WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_STA_START);
     WiFi.onEvent(applyTxCap, ARDUINO_EVENT_WIFI_AP_START);
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // The AP dropped the S31 for missing ACKs (802.11 reason 34) seconds after
+  // joining and NTP replies went missing. Alongside the profile's 15 dBm TX cap:
+  // no modem sleep from station start (the web server only turns it off once it
+  // starts, after the NTP wait) and 802.11b/g/n only (the S31's 11ax runs on a
+  // pre-release driver). Set before the station connects.
+  WiFi.onEvent(
+      [](arduino_event_id_t, arduino_event_info_t) {
+        esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+        if (err != ESP_OK) LOG_ERR("WIFI", "Disabling power save failed: %d", err);
+        err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+        if (err != ESP_OK) LOG_ERR("WIFI", "Limiting to 802.11b/g/n failed: %d", err);
+      },
+      ARDUINO_EVENT_WIFI_STA_START);
+#endif
 
   const auto wakeupReason = gpio.getWakeupReason();
   // Sample the wake hold now — a click wake is released within milliseconds of
   // boot — but defer the sleep-or-boot decision until SETTINGS is loaded below:
   // click-to-wake is a setting, and an X4 battery power-off cuts all power, so
   // only SD state survives to the next boot.
-  // The Metalio boots after the button is released, so it skips the check.
-  const bool wakeHoldVerified = wakeupReason != HalGPIO::WakeupReason::PowerButton || BoardConfig::isMetalioEInk4() ||
-                                gpio.verifyPowerButtonWakeup();
+  constexpr unsigned long WAKE_HOLD_MS = PowerButtonInput::LONG_PRESS_MS;
+  const bool wakeHoldVerified =
+      wakeupReason != HalGPIO::WakeupReason::PowerButton || gpio.verifyPowerButtonWakeup(WAKE_HOLD_MS);
   // EEGO A4: require a deliberate hold on the lock screen to wake
   // (Picco's double-click / hold check ran at top of setup() before touch init).
   constexpr unsigned long EEGO_WAKE_HOLD_MS = 400;
@@ -886,15 +979,6 @@ void setup() {
 
   halTiltSensor.begin();
   halClock.begin();
-
-#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
-  // Start SSD2677 reset + init + async CMD_POWER_ON (~91 ms charge-pump ramp)
-  // BEFORE Storage.begin() so the ramp finishes for free during SDMMC mount!
-  if (piccoWakeHeld) {
-    display.begin(true);
-    s_piccoDisplayBegunEarly = true;
-  }
-#endif
 
 #if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
   LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
@@ -980,7 +1064,7 @@ void setup() {
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
       // With Short Power Button Press = Sleep, a single click wakes on any
-      // device; otherwise the button must still be held (ghost-wake debounce).
+      // device; otherwise the button must remain held for a long press.
       // Picco: plugging in USB pulses the wake line; power on, as stock does.
       if (BoardConfig::isPicco() && !piccoWakeHeld) {
         LOG_DBG("MAIN", "Picco power-button wake: no double-click or hold, sleeping");
@@ -992,7 +1076,7 @@ void setup() {
       // shortPwrBtn away from SLEEP never rejects a valid Picco ULP wake.
       if (!BoardConfig::isPicco() && !wakeHoldVerified &&
           SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP) {
-        LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
+        LOG_DBG("MAIN", "Power-button wake not held for %lu ms, sleeping", WAKE_HOLD_MS);
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
       }
@@ -1006,10 +1090,11 @@ void setup() {
       // Most devices return to sleep after a USB-powered cold boot.
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
 #if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_PAPERMONO || FREEINK_DEVICE_EEGO_A4 || \
-    FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_WS397
+    FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_WS397 || FREEINK_DEVICE_PAPERS3
       // X4 Pro must stay awake so USB Serial/JTAG remains available after leaving
-      // USB Drive and reconnecting the cable. Paper Mono has no armable GPIO wake
-      // (its button is behind the PMIC). Metalio also needs native USB available
+      // USB Drive and reconnecting the cable. Paper Mono and PaperS3 have no
+      // armable GPIO wake (the button is behind the PMIC or power latch).
+      // Metalio also needs native USB available
       // after a USB-powered boot, as does the Picco. EEGO A4's post-flash reset reads as
       // POWERON (native-USB), so a flash would otherwise be misclassified as a
       // USB-power cold boot and sleep. The Waveshare 3.97 reads the same way (its
@@ -1061,9 +1146,32 @@ void setup() {
                             : isPersistedSleepWake ? BootResume::SplashlessWake
                                                    : BootResume::Splash;
   bool allowFastInitialReaderRefresh = false;
-  bool needsWakeRefresh = false;
+  bool cleanInitialHome = false;
 
   setupDisplayAndFonts(resume != BootResume::Splash);
+
+#if FREEINK_DEVICE_PAPERS3
+  // A power-on that follows a running session is a button click: show the
+  // sleep screen and power off, since the button cannot be read while running.
+  // Power lost mid-session reads the same and costs one extra click. The record
+  // is cleared first: if that write fails, boot normally instead of sleeping on
+  // every power-on.
+  if (const RunState lastRun = loadRunState(); lastRun != RunState::Asleep && esp_reset_reason() == ESP_RST_POWERON &&
+                                               !recoveryFirmwareMode && noteRunState(RunState::Asleep)) {
+    LOG_INF("MAIN", "Power button clicked while running, sleeping");
+    APP_STATE.lastSleepFromReader = lastRun == RunState::Reading;
+    // The power cut skipped the reader's exit, which clears this load guard.
+    // A saved path means the book did open.
+    if (APP_STATE.lastSleepFromReader && !APP_STATE.openEpubPath.empty()) APP_STATE.readerActivityLoadCount = 0;
+    APP_STATE.saveToFile();
+    repaintForClickSleep();
+    bleturner::beforeSleep(2000);
+    activityManager.goToSleep(false);
+    display.deepSleep();
+    Storage.prepareForDeepSleep();
+    powerManager.startDeepSleep(gpio);
+  }
+#endif
 
   switch (resume) {
     case BootResume::Silent:
@@ -1082,26 +1190,25 @@ void setup() {
           // the baseline for the first reader paint without refreshing the panel.
           renderer.cleanupGrayscaleWithFrameBuffer();
           allowFastInitialReaderRefresh = true;
-        } else if (BoardConfig::isPicco()) {
-          // Instant-on reader wake: fire the saved 48 KB page framebuffer onto
-          // glass asynchronously right now (~315 ms waveform), then bring up
-          // touch (~190 ms) and open the EPUB in parallel while the panel draws!
-          if (display.supportsAsyncRefresh()) {
-            display.displayBufferAsync(HalDisplay::FAST_REFRESH);
-            gpio.beginTouch();
-          } else {
-            display.displayBuffer(HalDisplay::FAST_REFRESH);
-          }
-          allowFastInitialReaderRefresh = true;
+        } else {
+          // The sleep image is still on the glass; drivers that track the
+          // glass draw the first frame from it instead of from white. Quick
+          // Resume leaves it in night polarity.
+          display.setInverted(SETTINGS.screenInverted != 0);
+          display.setGlassFrame(display.getFrameBuffer());
         }
       } else {
         // With the fading fix the X3 wake refresh is not promoted to HALF, and
         // controller RAM is white; clean the retained sleep image on the first Home paint.
-        needsWakeRefresh = true;
+        cleanInitialHome = true;
       }
       break;
     case BootResume::Splash:
       activityManager.goToBoot();
+#if FREEINK_DEVICE_EEGO_A4
+      // The A4 splash logo otherwise shows through the first Home selection.
+      cleanInitialHome = BoardConfig::isEegoA4();
+#endif
       break;
   }
 
@@ -1137,7 +1244,7 @@ void setup() {
              APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
     // crashed (indicated by readerActivityLoadCount > 0)
-    activityManager.goHome(HomeMenuItem::NONE, needsWakeRefresh);
+    activityManager.goHome(HomeMenuItem::NONE, cleanInitialHome);
   } else {
     // Clear app state to avoid getting into a boot loop if the epub doesn't load
     const auto path = APP_STATE.openEpubPath;
@@ -1145,14 +1252,6 @@ void setup() {
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
     activityManager.goToReader(path, allowFastInitialReaderRefresh);
-  }
-
-  // Finish deferred Picco touch bring-up (hidden inside Home/Boot/Reader's
-  // async wake refresh!) and wait for the first frame to complete before loop().
-  if (BoardConfig::isPicco()) {
-    gpio.beginTouch();
-    display.waitRefreshComplete();
-    LOG_INF("WAKE", "fully interactive at %lu ms", millis());
   }
 
   if (resume == BootResume::Silent) {
@@ -1278,6 +1377,10 @@ void loop() {
 
   renderer.setFadingFix(SETTINGS.fadingFix && CrossPointSettings::fadingFixSupported());
 
+#if FREEINK_DEVICE_PAPERS3
+  noteRunState(activityManager.isReaderActivity() ? RunState::Reading : RunState::Running);
+#endif
+
   // The ROM console does not depend on Arduino USB CDC's connection state.
   if ((Serial || FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF) && millis() - lastMemPrint >= 10000) {
     const auto heap = HalMemory::getInternalHeap();
@@ -1383,6 +1486,11 @@ void loop() {
         }
 #endif
       }
+#if CROSSPOINT_GRAY16_TUNING
+      else {
+        handleGray16Command(cmd);
+      }
+#endif
     }
   }
 
@@ -1422,7 +1530,7 @@ void loop() {
   // Check for any user activity (button press or release) or active background work
   if (lastActivityTime == 0) lastActivityTime = millis();
   const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
-                         halTiltSensor.hadActivity() || remoteActed;
+                         halTiltSensor.hadActivity() || remoteActed || mappedInputManager.hasRemoteClick();
   if (userInput) lastInputTime = millis();
   idleDisplayWhileAwake();
   if (userInput || activityManager.preventAutoSleep() || debugWifiConnecting ||
@@ -1702,9 +1810,8 @@ void loop() {
 #if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
       // A manual light sleep would drop the companion's advertising or link.
       if (epdRailsOff && !RenderLock::peek() && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
-          !bleCompanion.isActive() &&
-          !activityManager.preventAutoSleep() && !halTiltSensor.isAutoRotateTransitioning() &&
-          (millis() - lastDisplayActivityMs) >= 2000) {
+          !bleCompanion.isActive() && !activityManager.preventAutoSleep() &&
+          !halTiltSensor.isAutoRotateTransitioning() && (millis() - lastDisplayActivityMs) >= 2000) {
         const uint32_t sleepSliceMs =
             (activityManager.isReaderActivity() && halTiltSensor.isAutoRotateEnabled()) ? 220 : 450;
         powerManager.lightSleepIdle(gpio, sleepSliceMs);
@@ -1714,7 +1821,7 @@ void loop() {
         const unsigned long idleStart = millis();
         while (millis() - idleStart < 50) {
           delay(10);
-          if (gpio.rawInputActive()) break;
+          if (gpio.rawInputActive() || gpio.consumeTouchEdge()) break;
         }
       }
     } else {

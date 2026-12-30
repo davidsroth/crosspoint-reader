@@ -14,6 +14,7 @@
 
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
+#include "EpubReaderUtils.h"
 #include "LibrarianAskActivity.h"
 #include "MappedInputManager.h"
 #include "activities/ActivityResult.h"
@@ -522,7 +523,8 @@ void ClipSelectionActivity::loop() {
       }
       const int first = std::min(rangeStart, selected);
       const int last = std::max(rangeStart, selected);
-      const bool onStart = words[first].pageOffset == currentPageOffset && handleHitContains(first, true, touchX, touchY);
+      const bool onStart =
+          words[first].pageOffset == currentPageOffset && handleHitContains(first, true, touchX, touchY);
       const bool onEnd = words[last].pageOffset == currentPageOffset && handleHitContains(last, false, touchX, touchY);
       if (onStart || onEnd) return;
       // Two-tap range selection: tapping another word on the page extends or
@@ -846,7 +848,7 @@ bool ClipSelectionActivity::renderIncremental() {
     page.render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
     scope.endScanAndPrewarm();
     renderer.fillRect(left, top, right - left, bottom - top, false);
-    page.render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
+    EpubReaderUtils::renderPage(renderer, page, fontId, marginLeft + offsetX, marginTop + offset);
     drawSelection();
     renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
   }
@@ -906,7 +908,7 @@ void ClipSelectionActivity::render(RenderLock&&) {
   auto scope = fcm->createPrewarmScope();
   pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
   scope.endScanAndPrewarm();
-  pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
+  EpubReaderUtils::renderPage(renderer, pageAt(currentPageOffset), fontId, marginLeft + offsetX, marginTop + offset);
   if (wordCount != 0) drawSelection();
   renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
 

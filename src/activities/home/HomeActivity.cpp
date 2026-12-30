@@ -1,6 +1,7 @@
 #include "HomeActivity.h"
 
 #include <Bitmap.h>
+#include <CoverToBmpConverter.h>
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -160,6 +161,9 @@ void HomeActivity::loadRecentBooks(int maxBooks) {
       continue;
     }
 
+    // Keep the current file on its card; other recents follow Library eligibility.
+    if (!recentBooks.empty() && !library::isLibraryBookFile(book.path)) continue;
+
     recentBooks.push_back(book);
   }
 }
@@ -262,7 +266,7 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
       return;
     }
     book.coverBmpPath = epub->getThumbBmpPath();
-    const auto thumbPath = epub->getThumbBmpPath(height);
+    const auto thumbPath = epub->getThumbBmpPath(UITheme::coverThumbPixels(height));
     if (Storage.exists(thumbPath.c_str())) return;
 
     const bool isTextBook = Txt::isTxtOrMd(book.path);
@@ -276,8 +280,8 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     showLoadingOnce();
     if (isTextBook) {
       epub->setupCacheDir();
-      if (Txt::convertCoverImageToBmp(companionCover, thumbPath, height)) return;
-    } else if (epub->generateThumbBmpFromSource(height)) {
+      if (CoverToBmpConverter::coverFileToBmpFile(companionCover, thumbPath, UITheme::coverThumbPixels(height))) return;
+    } else if (epub->generateThumbBmpFromSource(UITheme::coverThumbPixels(height))) {
       return;
     }
   } else if (FsHelpers::hasXtcExtension(book.path)) {
@@ -287,10 +291,10 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
       return;
     }
     book.coverBmpPath = xtc->getThumbBmpPath();
-    if (Storage.exists(xtc->getThumbBmpPath(height).c_str())) return;
+    if (Storage.exists(xtc->getThumbBmpPath(UITheme::coverThumbPixels(height)).c_str())) return;
     if (xtc->load()) {
       showLoadingOnce();
-      if (xtc->generateThumbBmp(height)) return;
+      if (xtc->generateThumbBmp(UITheme::coverThumbPixels(height))) return;
     }
   }
   gridCoverFailures.push_back(book.path);
@@ -333,12 +337,11 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
           GUI.fillPopupProgress(renderer, popupRect, 10 + progress * (90 / recentBooks.size()));
           // Without a book cache (e.g. after "Delete Book Cache") there is no cached metadata,
           // so read the cover location straight from the EPUB.
-          bool success =
-              cacheLoaded ? epub.generateThumbBmp(thumbHeight) : epub.generateThumbBmpFromSource(thumbHeight);
-          if (!success) {
-            RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
-            book.coverBmpPath = "";
-          }
+          bool success = cacheLoaded ? epub.generateThumbBmp(UITheme::coverThumbPixels(thumbHeight))
+                                     : epub.generateThumbBmpFromSource(UITheme::coverThumbPixels(thumbHeight));
+          // A cache moved from older firmware leaves the stored path stale.
+          book.coverBmpPath = success ? epub.getThumbBmpPath() : "";
+          RECENT_BOOKS.updateBook(book.path, book.title, book.author, book.coverBmpPath);
           coverRendered = false;
           requestUpdate();
         } else if (FsHelpers::hasXtcExtension(book.path)) {
@@ -351,7 +354,7 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
               popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
             }
             GUI.fillPopupProgress(renderer, popupRect, 10 + progress * (90 / recentBooks.size()));
-            bool success = xtc.generateThumbBmp(thumbHeight);
+            bool success = xtc.generateThumbBmp(UITheme::coverThumbPixels(thumbHeight));
             if (!success) {
               RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
               book.coverBmpPath = "";
@@ -809,12 +812,9 @@ void HomeActivity::loop() {
       mappedInput.colTouch(touchedBook, content.x + metrics.contentSidePadding, coverColumnWidth, recentCount, coverY,
                            coverY + metrics.homeCoverTileHeight, coverColumnWidth);
   if (coverTouch != MappedInputManager::RowTouch::None) {
-    if (coverTouch == MappedInputManager::RowTouch::Down) {
-      if (selectorIndex != touchedBook) {
-        selectorIndex = touchedBook;
-        requestUpdate();
-      }
-    } else {
+    // No touch-down highlight: repainting it cost a full panel refresh before
+    // the tap's own. The tap selects and activates in one refresh.
+    if (coverTouch != MappedInputManager::RowTouch::Down) {
       selectorIndex = touchedBook;
       haptic_feedback::touchAction();
       activateSelection();
@@ -832,12 +832,7 @@ void HomeActivity::loop() {
   if (menuTouch != MappedInputManager::RowTouch::None) {
     const int touchedIndex =
         metrics.homeContinueReadingInMenu ? menuCol : menuCol + static_cast<int>(recentBooks.size());
-    if (menuTouch == MappedInputManager::RowTouch::Down) {
-      if (selectorIndex != touchedIndex) {
-        selectorIndex = touchedIndex;
-        requestUpdate();
-      }
-    } else {
+    if (menuTouch != MappedInputManager::RowTouch::Down) {  // no touch-down highlight, as above
       selectorIndex = touchedIndex;
       haptic_feedback::touchAction();
       activateSelection();
@@ -902,6 +897,14 @@ void HomeActivity::render(RenderLock&&) {
     coverRendered = false;
   }
   bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
+#if CROSSPOINT_GRAY_UI
+  // A snapshot that cannot be pasted back (taken without the gray levels a
+  // gray frame needs) is dropped, so the theme draws the cover from its file.
+  if (coverRendered && coverBufferStored && !bufferRestored) {
+    freeCoverBuffer();
+    coverRendered = false;
+  }
+#endif
 
   // Minimal Home top status strip: battery only on top-right (the hero clock
   // below replaces the redundant small header clock).
