@@ -406,7 +406,8 @@ changing their cached word-style flags and page layout.
 
 ### Version 44
 
-Each file in `sections/*.bin` stores one laid-out spine section. The header is
+Each file in `sections/*.bin` stores one laid-out spine section: `<spine>.bin`
+for portrait and `<spine>_landscape.bin` for landscape. The header is
 also the cache-busting key: if any layout-affecting setting differs from the
 current reader settings, the section is discarded and rebuilt.
 

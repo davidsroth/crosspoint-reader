@@ -122,13 +122,19 @@ constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) +
                                  sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t);
 }  // namespace
 
+// Portrait and landscape layouts are kept side by side, so rotating back to one loads it instead of rebuilding it.
+static std::string sectionFilePath(const std::string& cachePath, const int spineIndex, const bool landscape) {
+  return cachePath + "/sections/" + std::to_string(spineIndex) + (landscape ? "_landscape.bin" : ".bin");
+}
+
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
 // constructed/destroyed where the parser's full definition is visible.
 Section::Section(const std::shared_ptr<Epub>& epub, const int spineIndex, GfxRenderer& renderer)
     : epub(epub),
       spineIndex(spineIndex),
       renderer(renderer),
-      filePath(epub->getCachePath() + "/sections/" + std::to_string(spineIndex) + ".bin") {}
+      filePath(
+          sectionFilePath(epub->getCachePath(), spineIndex, renderer.getScreenWidth() > renderer.getScreenHeight())) {}
 
 // Suspend any in-progress build so every section.reset() / navigation / sleep path
 // persists the pages already laid out as a partial .bin instead of discarding them

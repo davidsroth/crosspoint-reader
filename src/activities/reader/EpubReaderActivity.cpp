@@ -2076,9 +2076,11 @@ void EpubReaderActivity::renderBook() {
     partialRebuildStartFailed = false;
 
     const bool cacheLoaded = section->loadSectionFile(renderSpec);
-    if (cacheLoaded) {
-      cachedChapterTotalPageCount = 0;
-      cachedVisibleTextOffset.reset();
+    // nextPageNumber may come from the other orientation's layout. It is right for this one only if that page
+    // starts at the remembered text; otherwise the text offset finds the page below.
+    if (cacheLoaded && cachedVisibleTextOffset.has_value() && nextPageNumber >= 0 &&
+        section->getVisibleTextOffsetForPage(static_cast<uint16_t>(nextPageNumber)) == cachedVisibleTextOffset) {
+      clearDeferredReposition();
     }
     const bool cacheComplete = cacheLoaded && !section->isPartial();
     const bool explicitOffsetJump = pendingOffsetJump.has_value();
@@ -2087,6 +2089,7 @@ void EpubReaderActivity::renderBook() {
         : (pendingPageJump.has_value() || !pendingAnchor.empty() || currentSpineIndex != cachedSpineIndex)
             ? std::nullopt
             : cachedVisibleTextOffset;
+    if (cacheLoaded && !offsetJump.has_value()) clearDeferredReposition();
     if (!cacheComplete) {
       if (section->isPartial()) {
         LOG_DBG("ERS", "Partial cache found (%d pages), resuming build...", section->pageCount);
@@ -2118,10 +2121,17 @@ void EpubReaderActivity::renderBook() {
       } else {
         const int target = pendingPageJump.has_value() ? *pendingPageJump : (nextPageNumber < 0 ? 0 : nextPageNumber);
         const bool anchorJump = !pendingAnchor.empty();
+        // The page in the partial that holds the wanted text, if the partial reaches that far.
+        const std::optional<uint16_t> partialOffsetPage = section->isPartial() && offsetJump.has_value()
+                                                              ? section->getPageForVisibleTextOffset(*offsetJump)
+                                                              : std::nullopt;
+        const bool targetAvailable =
+            offsetJump.has_value() ? partialOffsetPage.has_value() : target < static_cast<int>(section->pageCount);
+        const int coveredPage = partialOffsetPage.has_value() ? *partialOffsetPage : target;
 
-        if (section->isPartial() &&
-            (anchorJump ? section->getPageForAnchor(pendingAnchor).has_value()
-                        : target + PARTIAL_REBUILD_START_MARGIN < static_cast<int>(section->pageCount))) {
+        if (section->isPartial() && (anchorJump ? section->getPageForAnchor(pendingAnchor).has_value()
+                                                : targetAvailable && coveredPage + PARTIAL_REBUILD_START_MARGIN <
+                                                                         static_cast<int>(section->pageCount))) {
           LOG_DBG("ERS", "Partial covers target %d of %d; deferring extension build", target, section->pageCount);
         } else {
           const size_t spineBytes =
@@ -2132,7 +2142,6 @@ void EpubReaderActivity::renderBook() {
           if (anchorJump) {
             showPopup = !section->findAnchor(pendingAnchor).has_value() && spineBytes > BUILD_POPUP_BYTE_THRESHOLD;
           } else {
-            const bool targetAvailable = target < static_cast<int>(section->pageCount);
             showPopup = !targetAvailable && ((spineBytes > BUILD_POPUP_BYTE_THRESHOLD && willInflate) ||
                                              target > BUILD_POPUP_PAGE_THRESHOLD);
           }
@@ -2175,7 +2184,7 @@ void EpubReaderActivity::renderBook() {
           }
           while (!section->isBuildComplete() &&
                  (anchorJump               ? !section->findAnchorDuringBuild(pendingAnchor)
-                  : offsetJump.has_value() ? !section->buildReachedVisibleTextOffset(*offsetJump)
+                  : offsetJump.has_value() ? !targetAvailable && !section->buildReachedVisibleTextOffset(*offsetJump)
                                            : static_cast<int>(section->pageCount) <= target)) {
             if (buildPopupPending && millis() - buildStartMs >= BUILD_POPUP_DEADLINE_MS) {
               showBuildPopup(renderer, pagesUntilFullRefresh);
