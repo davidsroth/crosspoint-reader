@@ -118,6 +118,10 @@ On BOOX Picco, tap the large clock to open a landscape desk clock. Tap again or 
 
 Tap the weather strip to refresh it. Readings too old to trust are replaced by **Tap for weather**.
 
+On BOOX Picco, Home also has **Articles**, which lists saved web articles from `/Readeck/` and `/articles/`.
+
+On BOOX Picco, Home (Lyra themes), the Library, Articles and the lock screen have landscape layouts.
+
 ### 3.2 Reading Mode
 
 See [Reading Mode](#4-reading-mode) below for more information.
@@ -135,7 +139,7 @@ The Browse Files screen acts as a file and folder browser. The full path to the 
 
 The Library indexes up to 4,096 supported books on the SD card and shows their titles and authors without requiring you to remember their folders. Its three tabs provide different views. An arrow beside the active tab shows the sort direction:
 
-- **Recent** shows the books you opened most recently (up to ten) at the top, followed by the rest of the library ordered by when each file arrived on the card. Down shows the newest first; up shows the oldest files first, without the opened books on top. With **Hide New Files in Recent** turned on, the tab lists only the books you opened: down shows the most recently opened first, and up shows the least recently opened first. The setting applies only while no search is active; search results include books you have not opened.
+- **Recent** shows one list, newest first, that merges the books you opened most recently (up to ten) with the rest of the library: an opened book is placed by when you last opened it, so books added to the card since then come above it, and every other book is placed by when its file arrived. Opened books keep their order among themselves. Down shows the newest first; up shows the oldest files first, without moving the opened books. With **Hide New Files in Recent** turned on, the tab lists only the books you opened: down shows the most recently opened first, and up shows the least recently opened first. The setting applies only while no search is active; search results include books you have not opened.
 - **Title** groups books by the first letter of the title. Up sorts A-Z and down sorts Z-A. Titles beginning with numbers or punctuation appear under `#`; letters from non-English scripts, including Hebrew, have their own groups.
 - **Author** groups books by author. Up sorts A-Z and down sorts Z-A.
 
@@ -336,7 +340,7 @@ Side buttons, and Taps and gestures where supported by the device. See the
 - **Layout (reader only)**: Swap the order of the up and down side buttons from "Prev/Next" (default) to "Next/Prev". You can also disable them entirely. This change is only in effect when reading.
 
 - **Orient Front Buttons**: Make front-button directions follow the reading orientation. Available on devices without touch.
-- **Orient Side Buttons**: Available on all supported devices with side page buttons, including touch and button-only devices. Reverse the reader's selected **Layout (reader only)** in both landscape modes when enabled. Normal portrait always keeps the selected layout, and upside-down portrait always reverses it, whether this option is on or off. Layouts that give both buttons the same action, or disable them, are unchanged. This option is off by default, including when upgrading from a version without it. Existing saved choices are preserved.
+- **Orient Side Buttons**: Available on all supported devices with side page buttons, including touch and button-only devices. Reverse the reader's selected **Layout (reader only)** in both landscape modes when enabled. Normal portrait always keeps the selected layout, and upside-down portrait always reverses it, whether this option is on or off. Layouts that give both buttons the same action, or disable them, are unchanged. This option is off by default, including when upgrading from a version without it. Existing saved choices are preserved. On BOOX Picco held with the side buttons along the bottom, the right-hand button always goes forward, whatever **Layout (reader only)** and this option say (layouts that give both buttons the same action, or disable them, still apply).
 
 - **Page turn long press**: Set the action for a long press of a page-turn button.
   Open **Settings → Controls → Front buttons** or **Settings → Controls → Side buttons** on supported devices.
@@ -795,6 +799,8 @@ Bookmarks are stored in the `.crosspoint/bookmarks` folder in the JSON format.
 ### 5.3 Clippings and Highlights
 
 Select **Create Clipping** from the Reader Menu, move to the first word, and press **Confirm**. Move to the last word and press **Select** again to choose **Look Up**, **Clip**, or **Bookmark**. **Back** closes that popup without losing the selection. On touch devices, press and hold a word in the reader to select it. Drag either selection handle to adjust the range, then tap **Look Up**, **Clip**, or **Bookmark** above it. Hold the ending handle at the bottom edge or over the final word for one second to extend onto the next preloaded page. Selection covers up to three pages in the same chapter, subject to the 240 selectable-word limit. The toolbar overlays the page without shifting the text. Releasing a handle keeps the selection open; tapping outside the text dismisses it. **Look Up** searches the selected text in your dictionary; **Bookmark** toggles the bookmark on the selection’s final page. Saved ranges with source offsets remain highlighted after changes to font, spacing, orientation, or pagination. Ranges without source offsets can only be highlighted when their saved layout still matches. Press and hold highlighted text to remove that clipping; its deletion is sent on the next manual sync when **Sync Clippings** is enabled.
+
+On touch devices with side page buttons, after a long press the side buttons extend the selection a sentence at a time: the first press forward goes to the end of the current sentence.
 
 Select **View Clippings** to browse saved excerpts for the current book. Press **Confirm** to choose **Open** or **Go to Passage**, or hold **Confirm** for about 0.7 seconds to delete it. **Go to Passage** uses the saved text offset and is available for new, source-anchored clippings. Older clippings can still be read or deleted. Touch devices can open a clipping with a tap or delete it with a long press.
 

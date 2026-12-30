@@ -44,6 +44,10 @@ struct FakeWiFi {
     return now - startedAt > 60000 ? WIFI_SCAN_FAILED : WIFI_SCAN_RUNNING;
   }
 } WiFi;
+struct {
+  int yields = 0;
+  void yieldRadio() { ++yields; }
+} bleCompanion;
 enum class WifiSelectionState { SCANNING, NETWORK_LIST };
 struct WifiNetworkInfo {};
 struct ListNav {
@@ -90,6 +94,8 @@ int main() {
   // A scan that starts at once is read with no second request.
   auto activity = poll(0);
   assert(activity.resultsProcessed == 1 && WiFi.scanStarts == 1);
+  // The BLE companion gives up the radio before the scan.
+  assert(bleCompanion.yields == 1);
 
   // A scan refused after a failed join is asked for again, and auto-connect goes on.
   for (int refused = 1; refused <= 3; ++refused) {

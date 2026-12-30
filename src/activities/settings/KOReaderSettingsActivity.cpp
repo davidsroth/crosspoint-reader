@@ -67,7 +67,8 @@ void KOReaderSettingsActivity::activateIndex(const int index) {
   app.clearTapFlash();
   if (index == IDX_USERNAME) {
     startActivityForResult(std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_KOREADER_USERNAME),
-                                                                   KOREADER_STORE.getUsername(), 64, InputType::Text),
+                                                                   KOREADER_STORE.getUsername(), 64, InputType::Text,
+                                                                   /*dictation=*/true),
                            [this](const ActivityResult& result) {
                              if (!result.isCancelled) {
                                const auto& kb = std::get<KeyboardResult>(result.data);

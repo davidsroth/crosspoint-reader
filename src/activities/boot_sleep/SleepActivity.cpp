@@ -37,6 +37,8 @@
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
 #include "util/BookProgress.h"
+#include "util/GlyphLibrary.h"
+#include "util/Sideways.h"
 
 namespace {
 // Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
@@ -930,9 +932,9 @@ const uint8_t* selectBookGlyph(const std::string& bookPath, const std::string& t
   return BookGlyphAssets::kGlyph_OpenBook;
 }
 
-void drawCenteredGlyph(const GfxRenderer& renderer, const uint8_t* bitmap, int size, int yOffset = 0) {
+void drawCenteredGlyph(const GfxRenderer& renderer, const uint8_t* bitmap, int size, int yOffset = 0, int xOffset = 0) {
   if (!bitmap || size <= 0) return;
-  const int startX = (renderer.getScreenWidth() - size) / 2;
+  const int startX = (renderer.getScreenWidth() - size) / 2 + xOffset;
   const int startY = (renderer.getScreenHeight() - size) / 2 + yOffset;
   const int rowBytes = (size + 7) / 8;
   for (int row = 0; row < size; ++row) {
@@ -960,7 +962,7 @@ void drawStampGlyph(const GfxRenderer& renderer, const BookGlyphAssets::StampGly
   }
 }
 
-int drawLockProgressStamp(const GfxRenderer& renderer, int progress, int borderPx) {
+int drawLockProgressStamp(const GfxRenderer& renderer, int progress, int borderPx, bool atTop = false) {
   if (progress < 0) return 0;
   char text[12];
   std::snprintf(text, sizeof(text), "%d%%", progress);
@@ -987,8 +989,9 @@ int drawLockProgressStamp(const GfxRenderer& renderer, int progress, int borderP
 
   constexpr int kRightPad = 24;
   constexpr int kBottomPad = 22;
-  int cursorX = renderer.getScreenWidth() - borderPx - kRightPad - totalW;
-  const int lineTopY = renderer.getScreenHeight() - borderPx - kBottomPad - maxInkBottom;
+  // At the top it heads the left-hand column; at the bottom it sits in the right corner.
+  int cursorX = atTop ? borderPx + kRightPad : renderer.getScreenWidth() - borderPx - kRightPad - totalW;
+  const int lineTopY = atTop ? borderPx + 16 : renderer.getScreenHeight() - borderPx - kBottomPad - maxInkBottom;
 
   for (size_t i = 0; text[i] != '\0'; ++i) {
     const auto* g = findGlyph(text[i]);
@@ -1047,7 +1050,8 @@ std::string foldForStamp(const std::string& text) {
   return out;
 }
 
-int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, int borderPx, int rightReservedW) {
+int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, int borderPx, int rightReservedW,
+                        int columnW = 0) {
   constexpr int kSidePad = 24;
   constexpr int kBottomPad = 22;
   const int fallbackTopY = renderer.getScreenHeight() - borderPx - kBottomPad;
@@ -1084,10 +1088,11 @@ int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, 
     line2 = upper.substr(lastSpace + 1);
   }
 
+  const int startX = borderPx + kSidePad;
   constexpr int kTracking = 2;
   constexpr int kLineGap = 6;
-  const int maxW =
-      renderer.getScreenWidth() - 2 * (borderPx + kSidePad) - (rightReservedW > 0 ? rightReservedW + 24 : 0);
+  const int maxW = (columnW > 0 ? columnW : renderer.getScreenWidth() - 2 * (borderPx + kSidePad)) -
+                   (rightReservedW > 0 ? rightReservedW + 24 : 0);
   if (maxW <= 40) return fallbackTopY;
 
   int capInkBottom = 18;
@@ -1099,7 +1104,6 @@ int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, 
     capTop = static_cast<int>(gA->yOffset);
   }
 
-  const int startX = borderPx + kSidePad;
   const int line2TopY = renderer.getScreenHeight() - borderPx - kBottomPad - capInkBottom;
   const int line1TopY = line2TopY - capHeight - kLineGap;
 
@@ -1119,7 +1123,8 @@ int drawLockAuthorStamp(const GfxRenderer& renderer, const std::string& author, 
   return (line1.empty() ? line2TopY : line1TopY) + capTop;
 }
 
-void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, int borderPx, int anchorBottomY) {
+void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, int borderPx, int anchorBottomY,
+                        int columnW = 0) {
   if (title.empty()) return;
 
   constexpr size_t kCount = sizeof(BookGlyphAssets::kTitleGlyphs) / sizeof(BookGlyphAssets::kTitleGlyphs[0]);
@@ -1165,7 +1170,8 @@ void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, i
   constexpr int kGapAboveAuthor = 20;
   constexpr int kLineGap = 7;
   constexpr int kMaxLines = 4;
-  const int innerW = renderer.getScreenWidth() - 2 * (borderPx + kSidePad);
+  const int startX = borderPx + kSidePad;
+  const int innerW = columnW > 0 ? columnW : renderer.getScreenWidth() - 2 * startX;
   if (innerW * 58 / 100 <= 60) return;
 
   // Greedy word wrap into left-aligned lines; false if the text does not fit whole.
@@ -1196,7 +1202,7 @@ void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, i
 
   // A narrow column suits short titles. A long one gets the full width, then
   // loses its subtitle, and only then is cut with an ellipsis.
-  int maxW = innerW * 58 / 100;
+  int maxW = columnW > 0 ? innerW : innerW * 58 / 100;
   if (!wrap(upper, maxW)) {
     maxW = innerW;
     if (!wrap(upper, maxW)) {
@@ -1220,7 +1226,6 @@ void drawLockTitleStamp(const GfxRenderer& renderer, const std::string& title, i
     capInkBottom = static_cast<int>(gA->yOffset) + static_cast<int>(gA->height);
   }
 
-  const int startX = borderPx + kSidePad;
   const int lastLineTopY = anchorBottomY - kGapAboveAuthor - capInkBottom;
   const int firstLineTopY = lastLineTopY - static_cast<int>(lines.size() - 1) * (capHeight + kLineGap);
 
@@ -1262,43 +1267,59 @@ void SleepActivity::renderDefaultSleepScreen() const {
     bookAuthor = recents.front().author;
   }
 
+  // Held sideways when books are: the words take a column on the left, the glyph the right.
+  const bool sideways = piccoSideways();
+  if (sideways) ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  constexpr int kColumnW = 292;
+  constexpr int kGlyphLeft = 344;  // where the glyph's half begins
+
   renderer.clearScreen();
 
   // Thick solid frame flush at the edge of the screen.
   constexpr int kEdgeBorderPx = 28;
   renderer.drawRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), kEdgeBorderPx, true);
 
-  // Optional per-book custom BMP illustration sidecar: <bookPathWithoutExt>.glyph.bmp
+  // Custom art, most specific first: the book's own sidecar, then the shared
+  // defaults under GLYPH_DIR (publication, author, genre, default.bmp).
+  const auto drawGlyphFile = [this, sideways](const std::string& path) {
+    HalFile file;
+    if (!Storage.openFileForRead("SLP", path, file)) return false;
+    Bitmap bmp(file);
+    bool drawn = false;
+    if (bmp.parseHeaders() == BmpReaderError::Ok) {
+      const int maxSide = std::min(renderer.getScreenWidth(), renderer.getScreenHeight()) * 2 / 3;
+      const int drawW = std::min(bmp.getWidth(), maxSide);
+      const int drawH = std::min(bmp.getHeight(), maxSide);
+      const int left = sideways ? kGlyphLeft : 0;
+      const int x = left + (renderer.getScreenWidth() - left - (sideways ? 8 : 0) - drawW) / 2;
+      const int y = (renderer.getScreenHeight() - drawH) / 2 - (sideways ? 0 : 42);
+      drawn = renderer.drawBitmap(bmp, x, y, drawW, drawH);
+    }
+    file.close();
+    return drawn;
+  };
+
   bool drewCustom = false;
   if (!bookPath.empty()) {
-    const size_t dot = bookPath.find_last_of('.');
-    const std::string sidecar = (dot != std::string::npos ? bookPath.substr(0, dot) : bookPath) + ".glyph.bmp";
-    HalFile file;
-    if (Storage.openFileForRead("SLP", sidecar, file)) {
-      Bitmap bmp(file);
-      if (bmp.parseHeaders() == BmpReaderError::Ok) {
-        const int maxSide = std::min(renderer.getScreenWidth(), renderer.getScreenHeight()) * 2 / 3;
-        const int drawW = std::min(bmp.getWidth(), maxSide);
-        const int drawH = std::min(bmp.getHeight(), maxSide);
-        const int x = (renderer.getScreenWidth() - drawW) / 2;
-        const int y = (renderer.getScreenHeight() - drawH) / 2 - 42;
-        drewCustom = renderer.drawBitmap(bmp, x, y, drawW, drawH);
-      }
-      file.close();
+    for (const auto& path : glyphCandidates(bookPath, bookTitle, bookAuthor)) {
+      if ((drewCustom = drawGlyphFile(path))) break;
     }
   }
 
   if (!drewCustom) {
     const uint8_t* glyph = selectBookGlyph(bookPath, bookTitle, bookAuthor);
-    drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, -42);
+    drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, sideways ? 0 : -42,
+                      sideways ? (kGlyphLeft - 8) / 2 : 0);
   }
 
   const int progress = bookPath.empty() ? -1 : loadBookProgress(bookPath);
-  const int pctWidth = drawLockProgressStamp(renderer, progress, kEdgeBorderPx);
-  const int authorTopY = drawLockAuthorStamp(renderer, bookAuthor, kEdgeBorderPx, pctWidth);
-  drawLockTitleStamp(renderer, bookTitle, kEdgeBorderPx, authorTopY);
+  const int column = sideways ? kColumnW : 0;
+  const int pctWidth = drawLockProgressStamp(renderer, progress, kEdgeBorderPx, sideways);
+  const int authorTopY = drawLockAuthorStamp(renderer, bookAuthor, kEdgeBorderPx, sideways ? 0 : pctWidth, column);
+  drawLockTitleStamp(renderer, bookTitle, kEdgeBorderPx, authorTopY, column);
 
   renderer.displayBuffer(kSleepClean);
+  if (sideways) renderer.setOrientation(GfxRenderer::Orientation::Portrait);
 }
 
 void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground) const {

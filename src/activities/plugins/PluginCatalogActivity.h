@@ -44,7 +44,8 @@ class PluginCatalogActivity final : public CatalogActivity {
  public:
   // rootMode returns Home instead of popping to Settings.
   // Out-of-line construction/destruction needs the complete SecureHttpClient type.
-  explicit PluginCatalogActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool rootMode = false);
+  explicit PluginCatalogActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool rootMode = false,
+                                 std::string openPlugin = {}, bool syncNew = false);
   ~PluginCatalogActivity() override;
 
   void onEnter() override;
@@ -151,6 +152,12 @@ class PluginCatalogActivity final : public CatalogActivity {
   bool ignoreHubInstallerBackRelease = false;
   OptionPopup pluginHubPopup;
   bool rootMode = false;
+  // Plugin to open straight away (from Articles); Back then returns there.
+  const std::string openPlugin;
+  // Articles > Refresh: fetch the plugin's first list, download what is missing, return.
+  const bool syncNew;
+  static constexpr int SYNC_PAGES = 2;  // newest 20 at the Readeck plugin's page size
+  void syncNewItems();
   std::string pickerReturnName;  // plugin identity to reselect after leaving a catalog
   std::string downloadFailure;   // shown after "Download failed", e.g. "HTTP 404"
   std::vector<Item> items;

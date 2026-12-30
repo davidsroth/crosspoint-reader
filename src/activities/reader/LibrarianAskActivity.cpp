@@ -2,11 +2,13 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <Bitmap.h>
 #include <Epub/Page.h>
 #include <Epub/blocks/TextBlock.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalGPIO.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -14,9 +16,11 @@
 #include <SecureHttpClient.h>
 #include <Utf8.h>
 #include <WiFi.h>
+#include <esp_random.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 #include "CrossPointSettings.h"
 #include "DictionaryDefinitionActivity.h"
@@ -26,44 +30,102 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/ClipSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/Dictionary.h"
+#include "util/GlyphLibrary.h"
+#include "util/LibrarianArt.h"
 
 extern HalGPIO gpio;
 
+struct LibrarianPrompt {
+  StrId label;
+  const char* prompt;  // sent to the server, so not translated
+  KeyMark mark;
+};
+
 namespace {
 
-struct PromptPreset {
-  const char* label;
-  const char* prompt;
+constexpr LibrarianPrompt kNonfiction[] = {
+    {StrId::STR_ASK_EXPLAIN, "Explain what this passage is saying, in plain terms, and why it matters.", KeyMark::Dot},
+    {StrId::STR_ASK_CONTEXTUALIZE,
+     "Put this passage in context. Cover the events, ideas and figures that it refers to, or that bear on how and "
+     "why the author wrote it. Look to the world around the book more than to where the passage falls within it.",
+     KeyMark::Target},
+    {StrId::STR_ASK_CONNECT,
+     "Find where this turns up elsewhere in this book and in my other books, searching the library. Say which book and "
+     "where, and say so plainly if you find nothing.",
+     KeyMark::Link},
+    {StrId::STR_ASK_CHALLENGE,
+     "Make the best case against what this passage claims. Say who has actually made that case, and flag any "
+     "attribution you are not sure of.",
+     KeyMark::Triangle},
 };
 
-constexpr PromptPreset kPresets[] = {
-    {"Explain passage", "Explain this passage clearly in context."},
-    {"Context & references", "Explain any historical, literary, or conceptual references here."},
-    {"Why it matters", "What is the significance of this passage to the book's argument or story?"},
-    {"Critique / counterarguments", "What are the strongest criticisms or counterarguments to this idea?"},
-    {"Summarize section", "Briefly summarize the section or chapter surrounding this passage."},
-    {"Ask a question...", nullptr},
+constexpr LibrarianPrompt kFiction[] = {
+    {StrId::STR_ASK_EXPLAIN,
+     "Explain what is happening or being said in this passage, in plain terms. Do not give away anything past what "
+     "I have read.",
+     KeyMark::Dot},
+    {StrId::STR_ASK_CONTEXTUALIZE,
+     "Provide historical background for this passage: the events, people and terms it refers to. Do not give away "
+     "anything past what I have read.",
+     KeyMark::Target},
 };
-constexpr int kPresetCount = static_cast<int>(sizeof(kPresets) / sizeof(kPresets[0]));
-// Builds with the phone companion put "Voice (Phone Mic)" above the presets.
-constexpr int kVoiceRows = BleCompanion::isSupported() ? 1 : 0;
-constexpr int kRowCount = kPresetCount + kVoiceRows;
+
+constexpr LibrarianPrompt kFollowUp[] = {
+    {StrId::STR_ASK_EXPAND,
+     "Expand on your last answer. Go one level deeper without repeating what you already said, and without spoilers.",
+     KeyMark::Plus},
+    {StrId::STR_ASK_SIMPLIFY, "Say your last answer again more simply. Use short sentences and everyday words.",
+     KeyMark::Bar},
+    {StrId::STR_ASK_ILLUSTRATE,
+     "Give one concrete example that makes your last answer clear. Say how it maps back onto the passage, without "
+     "spoilers.",
+     KeyMark::Diamond},
+};
+
+constexpr LibrarianPrompt kMeaning = {StrId::STR_ASK_MEANING,
+                                      "Explain what the selected word means here, in two or three sentences."};
+
+// The question still waiting for its answer. Kept past the activity, so asking it again
+// (Retry, the Wi-Fi fallback, or reopening the sheet) asks the server for the same answer.
+std::string unansweredKey;
+std::string unansweredId;
+
+constexpr int kSheetGrabberW = 72;  // the reader menu sheet's handle
+constexpr int kSheetGrabberH = 5;
+constexpr int kSheetHandleBand = 36;
+constexpr int kSheetMargin = separate_key::kMargin;
+constexpr int kKeyGap = separate_key::kGap;
+constexpr int kKeyH = separate_key::kHeight;
+constexpr int kKeyPad = separate_key::kPad;
+constexpr int kQuoteMaxLines = 4;  // of the highlighted passage, above the answer
+constexpr int kQuoteRuleW = 3;
+constexpr int kQuoteIndent = 16;
+constexpr int kAnswerCueH = 132;                     // page number and the Done / Follow up keys under the text
+constexpr int kFollowUpTapH = kKeyH + kSheetMargin;  // a tap this close to the bottom opens the follow-ups
+
+bool isSingleWord(const std::string& s) {
+  const size_t first = s.find_first_not_of(" \n\r\t");
+  if (first == std::string::npos) return false;
+  const size_t last = s.find_last_not_of(" \n\r\t");
+  // The length limit keeps unspaced scripts (CJK sentences) out.
+  return last - first < 48 && s.find_first_of(" \n\r\t", first) > last;
+}
+
 constexpr size_t kMaxResponseBytes = 32 * 1024;
 constexpr size_t kMaxHistoryTurns = 6;
-constexpr unsigned long kRequestDeadlineMs = 40000;
-constexpr int kAnswerMarginX = 28;
-constexpr int kAnswerHeaderH = 56;
-constexpr int kAnswerBodyTop = 62;
-constexpr int kAnswerFooterH = 68;
+// The server may search the book before it answers, which can take about 90 s.
+constexpr uint32_t kRequestTimeoutMs = 95000;
+constexpr unsigned long kRequestDeadlineMs = 100000;
+constexpr int kAnswerMarginX = 28;  // the phone waiting screen
 // The companion accepts 32 KB per message; leave room for the envelope.
 constexpr size_t kMaxPayloadBytes = 30 * 1024;
 constexpr size_t kMaxPreviewBytes = 4096;
 constexpr uint32_t kPhoneRepaintMs = 1200;
-constexpr uint32_t kPhoneAnswerTimeoutMs = 60000;
-constexpr uint32_t kPhoneListenTimeoutMs = 120000;
+constexpr uint32_t kPhoneAnswerTimeoutMs = 95000;
 constexpr int kPhoneCancelH = 72;  // tap band at the bottom of the waiting screen
 
 // UTF-8-safe head truncation (never splits a multibyte sequence).
@@ -84,22 +146,6 @@ std::string utf8Tail(const std::string& s, size_t maxBytes) {
     ++start;
   }
   return s.substr(start);
-}
-
-// Strip lightweight markdown emphasis (**bold**, `code`) into clean prose for e-ink.
-std::string cleanMarkdown(const std::string& in) {
-  std::string out;
-  out.reserve(in.size());
-  for (size_t i = 0; i < in.size(); ++i) {
-    if (in[i] == '*' && i + 1 < in.size() && in[i + 1] == '*') {
-      ++i;
-      continue;
-    }
-    if (in[i] == '`') continue;
-    if (in[i] == '\r') continue;
-    out.push_back(in[i]);
-  }
-  return out;
 }
 
 bool readSmallFile(const char* path, std::string& out, size_t maxBytes = 4096) {
@@ -127,25 +173,139 @@ bool LibrarianAskActivity::isConfigured() {
   return bleCompanion.isConnected() || Storage.exists(CONFIG_PATH);
 }
 
-LibrarianAskActivity::PromptCardLayout LibrarianAskActivity::computePromptLayout() const {
-  PromptCardLayout l;
-  const int screenW = renderer.getScreenWidth();
-  const int screenH = renderer.getScreenHeight();
-  const bool compact = screenH <= 520;  // Picco landscape (800x480)
-  l.cardW = std::min(compact ? 520 : 420, screenW - 28);
-  l.snippetLines = compact ? 1 : 2;
-  const int headerH = compact ? 84 : 118;
-  const int footerH = compact ? 42 : 56;
-  const int maxCardH = screenH - 16;
-  l.rowH = std::clamp((maxCardH - headerH - footerH) / kRowCount, 42, 56);
-  l.cardH = headerH + kRowCount * l.rowH + footerH;
-  l.cardX = (screenW - l.cardW) / 2;
-  l.cardY = std::max(8, (screenH - l.cardH) / 2);
-  l.listTop = l.cardY + headerH;
-  return l;
+bool LibrarianAskActivity::hasServer() {
+  std::string url, token;
+  return loadConfig(url, token);
 }
 
-bool LibrarianAskActivity::loadConfig(std::string& urlOut, std::string& tokenOut) const {
+LibrarianAskActivity::Sheet LibrarianAskActivity::computeSheet() const {
+  Sheet sheet;
+  const bool followUp = !turns.empty();
+  const auto add = [&sheet](const LibrarianPrompt& prompt) { sheet.prompts[sheet.promptCount++] = &prompt; };
+  if (followUp) {
+    for (const auto& p : kFollowUp) add(p);
+  } else {
+    if (isSingleWord(ctx.selection)) add(kMeaning);
+    if (fiction) {
+      for (const auto& p : kFiction) add(p);
+    } else {
+      for (const auto& p : kNonfiction) add(p);
+    }
+  }
+  const Rect area = UITheme::getContentArea(renderer);
+  const bool landscape = area.width > area.height;
+#ifdef SIMULATOR
+  sheet.mic = true;  // no companion there; shown so the layout can be judged
+#else
+  sheet.mic = BleCompanion::isSupported();
+#endif
+  sheet.rowH = landscape ? separate_key::kLandscapeHeight : kKeyH;
+  const int height = sheet.rows() * sheet.rowH + (sheet.rows() - 1) * kKeyGap + kKeyGap;  // wider gap above "Ask…"
+  sheet.grid = Rect{area.x + kSheetMargin, area.y + area.height - height, area.width - 2 * kSheetMargin, height};
+  sheet.top = sheet.grid.y - kSheetHandleBand;
+  return sheet;
+}
+
+// Items are the prompts, then "Ask…". An odd first prompt takes the whole first row.
+Rect LibrarianAskActivity::Sheet::cell(const int item) const {
+  const int half = (grid.width - kKeyGap) / 2;
+  const int pitch = rowH + kKeyGap;
+  const int odd = promptCount % 2;
+  if (item >= promptCount) {
+    // Edge to edge, unlike the keys above it: no box, only the line on top.
+    const int width = grid.width + 2 * kSheetMargin;
+    const int micW = mic ? rowH + 2 * kSheetMargin : 0;
+    const int y = grid.y + grid.height - rowH;
+    if (item == promptCount) return Rect{grid.x - kSheetMargin, y, width - micW, rowH};
+    return Rect{grid.x - kSheetMargin + width - micW, y, micW, rowH};
+  }
+  if (odd && item == 0) return Rect{grid.x, grid.y, grid.width, rowH};
+  const int slot = item + odd;  // position in the two-column grid
+  const bool right = slot % 2;
+  return Rect{grid.x + (right ? half + kKeyGap : 0), grid.y + slot / 2 * pitch,
+              right ? grid.width - half - kKeyGap : half, rowH};
+}
+
+void LibrarianAskActivity::openSheet() {
+  selectedPrompt = 0;
+  cursorShown = !mappedInput.hasTouch();
+}
+
+void LibrarianAskActivity::showFollowUp() {
+  {
+    RenderLock lock;
+    phase = Phase::PickPrompt;
+    toastText.clear();
+    toastUntilMs = 0;
+    openSheet();
+  }
+  requestUpdate();
+}
+
+void LibrarianAskActivity::startPrompt(const std::string& question) {
+  setLoadingState(bleCompanion.isConnected()        ? "Asking via iPhone..."
+                  : (WiFi.status() == WL_CONNECTED) ? "Asking Librarian..."
+                                                    : "Connecting to Wi-Fi...",
+                  true, question);
+  requestUpdate();
+}
+
+void LibrarianAskActivity::activate(const Sheet& sheet, const int item) {
+  if (item < sheet.promptCount) {
+    startPrompt(sheet.prompts[item]->prompt);
+  } else if (item == sheet.promptCount) {
+    launchCustomQuestion(turns.empty() ? "Ask Librarian" : "Follow up");
+  } else {
+    launchVoiceQuestion();
+  }
+}
+
+// Closes the sheet: back to the book, or to the answer it was raised over.
+void LibrarianAskActivity::leaveSheet() {
+  if (turns.empty()) {
+    finish();
+    return;
+  }
+  {
+    RenderLock lock;
+    phase = Phase::ShowingAnswer;
+  }
+  requestUpdate();
+}
+
+Rect LibrarianAskActivity::answerArea() const {
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  top += SETTINGS.screenMargin;
+  left += SETTINGS.screenMargin;
+  right += SETTINGS.screenMargin;
+  return Rect{left, top, renderer.getScreenWidth() - left - right,
+              renderer.getScreenHeight() - top - bottom - kAnswerCueH};
+}
+
+int LibrarianAskActivity::answerLineHeight() const {
+  return std::max(16, renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression()));  // as the reader
+}
+
+int LibrarianAskActivity::quoteHeight() const {
+  const int lineH = answerLineHeight();
+  return quoteLines.empty() ? 0 : static_cast<int>(quoteLines.size()) * lineH + lineH / 2;
+}
+
+markdown::Metrics LibrarianAskActivity::textMetrics(const int font) {
+  measureFontId = font;
+  return {this,
+          [](void* context, const char* text, const uint8_t style) {
+            const auto* self = static_cast<const LibrarianAskActivity*>(context);
+            return self->renderer.getTextAdvanceX(self->measureFontId, text, static_cast<EpdFontFamily::Style>(style));
+          },
+          [](void* context, const uint8_t style) {
+            const auto* self = static_cast<const LibrarianAskActivity*>(context);
+            return self->renderer.getSpaceWidth(self->measureFontId, static_cast<EpdFontFamily::Style>(style));
+          }};
+}
+
+bool LibrarianAskActivity::loadConfig(std::string& urlOut, std::string& tokenOut) {
   std::string raw;
   if (!readSmallFile(CONFIG_PATH, raw)) return false;
   JsonDocument doc;
@@ -171,16 +331,30 @@ void LibrarianAskActivity::onEnter() {
   bleWaiting = false;
   wifiOnly = false;
   bleCompanion.setCurrentBook(ctx.bookTitle, ctx.bookAuthor, ctx.progress);
-  shownPhoneConnected = bleCompanion.isConnected();
-  // Voice leads when the phone is there; otherwise the first preset does.
-  selectedPrompt = shownPhoneConnected ? 0 : kVoiceRows;
+  fiction = glyphGenre(ctx.bookTitle) == "fiction";
+  if (artMode()) {
+    phase = Phase::Art;
+    artStatus.clear();
+  } else {
+    openSheet();
+  }
+  // A second framebuffer is only affordable with PSRAM; without it the sheet sits on a blank screen.
+  if (!artMode() && HalMemory::getPsramHeap().totalBytes > 0) {
+    RenderLock lock;
+    backdrop = makeUniqueNoThrow<uint8_t[]>(renderer.getBufferSize());
+    if (backdrop) {
+      memcpy(backdrop.get(), renderer.getFrameBuffer(), renderer.getBufferSize());
+    } else {
+      LOG_ERR("LIB", "OOM: page behind the sheet (%zu bytes)", renderer.getBufferSize());
+    }
+  }
   requestUpdate();
 
 #ifndef SIMULATOR
   // Speculative non-blocking Wi-Fi pre-warm: start associating to the last-known
   // AP in the background while the user picks a preset or types their question.
   // Release BLE advertising first so Wi-Fi gets full DMA heap and WIFI_PS_NONE.
-  if (!shownPhoneConnected && WiFi.status() != WL_CONNECTED) {
+  if (!bleCompanion.isConnected() && WiFi.status() != WL_CONNECTED) {
     WIFI_STORE.loadFromFile();
     std::string targetSsid = WIFI_STORE.getLastConnectedSsid();
     std::optional<WifiCredential> cred;
@@ -210,6 +384,7 @@ void LibrarianAskActivity::onExit() {
   // never acquire RenderLock or call requestUpdateAndWait() here.
   if (bleWaiting) cancelPhoneRequest();
   selectionPages.clear();
+  backdrop.reset();
   if (wifiWasOffOnEntry && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -292,8 +467,8 @@ bool LibrarianAskActivity::ensureWifiConnected() {
     const auto cred = WIFI_STORE.findCredential(apSsid);
     if (!cred) continue;
     const int32_t rssi = WiFi.RSSI(i);
-    auto it = std::find_if(candidates.begin(), candidates.end(),
-                           [&apSsid](const Candidate& c) { return c.ssid == apSsid; });
+    auto it =
+        std::find_if(candidates.begin(), candidates.end(), [&apSsid](const Candidate& c) { return c.ssid == apSsid; });
     if (it == candidates.end()) {
       candidates.push_back({apSsid, cred->password, rssi});
     } else if (rssi > it->rssi) {
@@ -345,40 +520,61 @@ bool LibrarianAskActivity::ensureWifiConnected() {
 #endif
 }
 
-void LibrarianAskActivity::launchCustomQuestion(const char* title) {
-  auto kb = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, title, "");
+void LibrarianAskActivity::launchVoiceQuestion() {
+  launchCustomQuestion(turns.empty() ? "Ask Librarian" : "Follow up", /*byVoice=*/true);
+}
+
+void LibrarianAskActivity::launchCustomQuestion(const char* title, const bool byVoice) {
+  // The pre-warm join is ours to drop if dictation needs the radio.
+  auto kb = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, title, "", 0, InputType::Text,
+                                                     /*dictation=*/true, /*speculativeWifi=*/wifiWasOffOnEntry,
+                                                     /*askByVoice=*/byVoice);
   if (!kb) {
     setErrorState("Out of memory opening keyboard.");
     requestUpdate();
     return;
   }
   startActivityForResult(std::move(kb), [this](const ActivityResult& result) {
-    if (result.isCancelled) {
-      {
-        RenderLock lock;
-        phase = turns.empty() ? Phase::PickPrompt : Phase::ShowingAnswer;
+#ifndef SIMULATOR
+    if (WiFi.getMode() == WIFI_MODE_NULL) prewarmStarted = false;
+#endif
+    if (!result.isCancelled) {
+      const auto& kr = std::get<KeyboardResult>(result.data);
+      if (!kr.text.empty()) {
+        startPrompt(kr.text);
+        return;
       }
-      requestUpdate();
-      return;
     }
-    const auto& kr = std::get<KeyboardResult>(result.data);
-    if (kr.text.empty()) {
-      {
-        RenderLock lock;
-        phase = turns.empty() ? Phase::PickPrompt : Phase::ShowingAnswer;
-      }
-      requestUpdate();
-      return;
-    }
-    setLoadingState(bleCompanion.isConnected()         ? "Asking via iPhone..."
-                    : (WiFi.status() == WL_CONNECTED) ? "Asking Librarian..."
-                                                      : "Connecting to Wi-Fi...",
-                    true, kr.text);
     requestUpdate();
   });
 }
 
+void LibrarianAskActivity::beginRequest(const std::string& question) {
+  const std::string key = ctx.bookTitle + '\n' + ctx.selection + '\n' + question + '\n' + std::to_string(turns.size());
+  if (key != unansweredKey) {
+    char id[20];
+    std::snprintf(id, sizeof(id), "p%08lx%08lx", static_cast<unsigned long>(esp_random()),
+                  static_cast<unsigned long>(esp_random()));
+    unansweredKey = key;
+    unansweredId = id;
+  }
+  requestId = unansweredId;
+}
+
+void LibrarianAskActivity::retryQuestion() {
+  setLoadingState(bleCompanion.isConnected() ? "Asking via iPhone..." : "Connecting to Wi-Fi...", true,
+                  pendingQuestion);
+  requestUpdate();
+}
+
+Rect LibrarianAskActivity::errorKey(const bool retry) const {
+  const int width = (renderer.getScreenWidth() - 2 * kSheetMargin - kKeyGap) / 2;
+  const int y = renderer.getScreenHeight() - kKeyH - kSheetMargin;
+  return Rect{retry ? renderer.getScreenWidth() - kSheetMargin - width : kSheetMargin, y, width, kKeyH};
+}
+
 void LibrarianAskActivity::askQuestion(const std::string& question) {
+  beginRequest(question);
   const bool skipPhone = wifiOnly;
   wifiOnly = false;
   if (!skipPhone && startPhoneAsk(question)) return;
@@ -441,7 +637,7 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
   freeink::SecureHttpClient http;
   http.setInsecure();
   http.setReuse(false);
-  http.setTimeout(35000);
+  http.setTimeout(kRequestTimeoutMs);
   http.setUserAgent("CrossPoint-Picco");
 
   if (!http.begin(endpoint.c_str())) {
@@ -482,8 +678,8 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
     return false;
   };
 
-  const int code = http.sendRequest("POST", reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), onData,
-                                    shouldAbort);
+  const int code =
+      http.sendRequest("POST", reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), onData, shouldAbort);
   const bool complete = http.responseComplete();
   http.end();
 
@@ -505,7 +701,7 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
     return;
   }
   if (deadlineHit) {
-    setErrorState("Librarian timed out (40 s). Tap to return.");
+    setErrorState("Librarian timed out. Tap to return.");
     requestUpdateAndWait();
     return;
   }
@@ -554,7 +750,9 @@ void LibrarianAskActivity::askQuestion(const std::string& question) {
 void LibrarianAskActivity::showAnswer(const std::string& question, const std::string& text) {
   RenderLock lock;
   turns.push_back({question, text});
-  answerText = cleanMarkdown(text);
+  unansweredKey.clear();
+  backdrop.reset();  // follow-ups sit over the answer
+  answerText = text;
   repaginateAnswer();
   currentPage = 0;
   phase = Phase::ShowingAnswer;
@@ -571,6 +769,7 @@ std::string LibrarianAskActivity::buildAskPayload(const std::string& question) c
     reqDoc["bookAuthor"] = ctx.bookAuthor;
     reqDoc["chapterTitle"] = ctx.chapterTitle;
     reqDoc["spoilerGuard"] = true;
+    reqDoc["requestId"] = requestId;
     reqDoc["progress"] = ctx.progress;
 
     JsonArray entries = reqDoc["entries"].to<JsonArray>();
@@ -591,11 +790,9 @@ std::string LibrarianAskActivity::buildAskPayload(const std::string& question) c
 
     JsonObject cur = reqDoc["current"].to<JsonObject>();
     cur["question"] = question;
-    if (history == 0) {
-      cur["selection"] = utf8Head(ctx.selection, 3000);
-      if (!ctx.contextBefore.empty()) cur["contextBefore"] = utf8Tail(ctx.contextBefore, 1600);
-      if (!ctx.contextAfter.empty()) cur["contextAfter"] = utf8Head(ctx.contextAfter, 1600);
-    }
+    cur["selection"] = utf8Head(ctx.selection, 3000);
+    if (!ctx.contextBefore.empty()) cur["contextBefore"] = utf8Tail(ctx.contextBefore, 1600);
+    if (!ctx.contextAfter.empty()) cur["contextAfter"] = utf8Head(ctx.contextAfter, 1600);
 
     payload.clear();
     serializeJson(reqDoc, payload);
@@ -634,39 +831,9 @@ bool LibrarianAskActivity::startPhoneAsk(const std::string& question) {
   return false;
 }
 
-void LibrarianAskActivity::startPhoneVoice() {
-  PhoneRequest request;
-  request.id = bleCompanion.nextRequestId('v');
-  request.voice = true;
-  const std::string id = request.id;
-  const std::string payload = buildAskPayload("");
-  beginPhoneWait(std::move(request), "Listening on iPhone...");
-  if (bleCompanion.sendVoiceStart(id, payload)) return;
-  bleWaiting = false;
-  setErrorState("Could not reach the iPhone.");
-  requestUpdate();
-}
-
-void LibrarianAskActivity::stopPhoneRecording() {
-  if (!phone.voice || phone.submitted) return;
-  haptic_feedback::touchAction();
-  {
-    RenderLock lock;
-    phone.submitted = true;
-    phone.lastEventMs = millis();
-    statusText = "Sending...";
-  }
-  requestUpdate();
-  bleCompanion.sendVoiceStop(phone.id);
-}
-
 // No RenderLock: onExit() calls this with the lock held.
 void LibrarianAskActivity::cancelPhoneRequest() {
-  if (phone.voice) {
-    bleCompanion.sendVoiceCancel(phone.id);
-  } else {
-    bleCompanion.sendAskCancel(phone.id);
-  }
+  bleCompanion.sendAskCancel(phone.id);
   bleWaiting = false;
 }
 
@@ -674,15 +841,14 @@ void LibrarianAskActivity::leavePhoneWait() {
   {
     RenderLock lock;
     phase = turns.empty() ? Phase::PickPrompt : Phase::ShowingAnswer;
-    shownPhoneConnected = bleCompanion.isConnected();
   }
   requestUpdate();
 }
 
-// The link dropped or the phone went quiet: ask over Wi-Fi when the whole question is known.
+// The link dropped or the phone went quiet: ask over Wi-Fi.
 void LibrarianAskActivity::phoneRequestFailed(const std::string& reason) {
   bleWaiting = false;
-  const std::string question = !phone.voice ? phone.question : phone.transcriptFinal ? phone.transcript : std::string();
+  const std::string question = phone.question;
   if (!question.empty() && Storage.exists(CONFIG_PATH)) {
     LOG_INF("LIB", "%s Falling back to Wi-Fi", reason.c_str());
     wifiOnly = true;
@@ -700,11 +866,8 @@ bool LibrarianAskActivity::handlePhoneEvent(const BleAskEvent& event) {
       bleWaiting = false;
       setErrorState("Librarian returned an empty response.");
     } else {
-      const std::string question = !phone.voice             ? phone.question
-                                   : phone.transcript.empty() ? std::string("(spoken question)")
-                                                              : phone.transcript;
       bleWaiting = false;
-      showAnswer(question, event.text);
+      showAnswer(phone.question, event.text);
     }
     requestUpdate();
     return true;
@@ -716,34 +879,12 @@ bool LibrarianAskActivity::handlePhoneEvent(const BleAskEvent& event) {
     return true;
   }
 
+  if (event.type != BleAskEvent::Type::Delta) return false;  // voice events are for the keyboard
   RenderLock lock;
   phone.lastEventMs = millis();
-  switch (event.type) {
-    case BleAskEvent::Type::Delta:
-      phone.submitted = true;
-      phone.preview += event.text;
-      if (phone.preview.size() > kMaxPreviewBytes) phone.preview = utf8Tail(phone.preview, kMaxPreviewBytes / 2);
-      statusText = "Answering...";
-      break;
-    case BleAskEvent::Type::VoiceTranscript:
-      phone.transcript = event.text;
-      phone.transcriptFinal = event.isFinal;
-      break;
-    case BleAskEvent::Type::VoiceStatus:
-      if (event.text == "listening") {
-        if (!phone.submitted) statusText = "Listening on iPhone...";
-      } else if (event.text == "transcribing") {
-        phone.submitted = true;
-        statusText = "Transcribing...";
-      } else if (event.text == "thinking") {
-        phone.submitted = true;
-        statusText = "Thinking...";
-      }
-      break;
-    case BleAskEvent::Type::Done:
-    case BleAskEvent::Type::Error:
-      break;  // handled above
-  }
+  phone.preview += event.text;
+  if (phone.preview.size() > kMaxPreviewBytes) phone.preview = utf8Tail(phone.preview, kMaxPreviewBytes / 2);
+  statusText = "Answering...";
   phoneRepaintPending = true;
   return false;
 }
@@ -764,13 +905,7 @@ void LibrarianAskActivity::loopPhoneWait() {
     if (ty >= renderer.getScreenHeight() - kPhoneCancelH) {
       cancelPhoneRequest();
       leavePhoneWait();
-    } else {
-      stopPhoneRecording();
     }
-    return;
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    stopPhoneRecording();
     return;
   }
 
@@ -778,8 +913,7 @@ void LibrarianAskActivity::loopPhoneWait() {
     phoneRequestFailed("iPhone disconnected.");
     return;
   }
-  const bool listening = phone.voice && !phone.submitted;
-  if (millis() - phone.lastEventMs >= (listening ? kPhoneListenTimeoutMs : kPhoneAnswerTimeoutMs)) {
+  if (millis() - phone.lastEventMs >= kPhoneAnswerTimeoutMs) {
     cancelPhoneRequest();
     phoneRequestFailed("The iPhone did not answer.");
     return;
@@ -794,44 +928,32 @@ void LibrarianAskActivity::loopPhoneWait() {
 
 void LibrarianAskActivity::repaginateAnswer() {
   answerPages.clear();
-  const int screenW = renderer.getScreenWidth();
-  const int screenH = renderer.getScreenHeight();
-  const int maxW = screenW - kAnswerMarginX * 2;
-  const int bodyH = screenH - kAnswerHeaderH - kAnswerFooterH - 16;
-  const int lineH = std::max(20, renderer.getLineHeight(fontId) + 4);
-  const int maxLinesPerPage = std::max(4, bodyH / lineH);
+  const Rect area = answerArea();
+  const int maxW = area.width;
+  const int maxLinesPerPage = std::max(4, area.height / answerLineHeight());
 
-  std::vector<std::string> allLines;
-  size_t pos = 0;
-  while (pos < answerText.size()) {
-    size_t nl = answerText.find('\n', pos);
-    std::string para = (nl == std::string::npos) ? answerText.substr(pos) : answerText.substr(pos, nl - pos);
-    pos = (nl == std::string::npos) ? answerText.size() : nl + 1;
+  std::string passage = ctx.selection;
+  std::replace_if(
+      passage.begin(), passage.end(), [](const char c) { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
+  renderer.ensureSdCardFontReady(fontId, passage.c_str(), 0x0F);
+  quoteLines =
+      renderer.wrappedText(fontId, passage.c_str(), maxW - kQuoteIndent, kQuoteMaxLines, EpdFontFamily::ITALIC);
 
-    while (!para.empty() && para.front() == ' ') para.erase(para.begin());
-    while (!para.empty() && para.back() == ' ') para.pop_back();
-    if (para.empty()) {
-      if (!allLines.empty() && !allLines.back().empty()) allLines.emplace_back("");
-      continue;
-    }
-
-    auto wrapped = renderer.wrappedText(fontId, para.c_str(), maxW, 64);
-    for (auto& line : wrapped) allLines.push_back(std::move(line));
-    allLines.emplace_back("");
-  }
-  while (!allLines.empty() && allLines.back().empty()) allLines.pop_back();
-
-  std::vector<std::string> page;
-  for (const auto& line : allLines) {
-    if (page.empty() && line.empty()) continue;
-    page.push_back(line);
-    if (static_cast<int>(page.size()) >= maxLinesPerPage) {
+  renderer.ensureSdCardFontReady(fontId, answerText.c_str(), 0x0F);
+  std::vector<markdown::Line> page;
+  for (auto& line : markdown::layout(answerText, maxW, textMetrics(fontId))) {
+    if (page.empty() && line.spans.empty()) continue;
+    page.push_back(std::move(line));
+    // The quote takes room from the first page only.
+    const int room =
+        answerPages.empty() ? std::max(4, (area.height - quoteHeight()) / answerLineHeight()) : maxLinesPerPage;
+    if (static_cast<int>(page.size()) >= room) {
       answerPages.push_back(std::move(page));
       page.clear();
     }
   }
   if (!page.empty()) answerPages.push_back(std::move(page));
-  if (answerPages.empty()) answerPages.push_back({"(No response)"});
+  if (answerPages.empty()) answerPages.push_back({markdown::Line{{markdown::Span{"(No response)"}}}});
 }
 
 void LibrarianAskActivity::startAnswerSelection(const int touchX, const int touchY) {
@@ -840,62 +962,69 @@ void LibrarianAskActivity::startAnswerSelection(const int touchX, const int touc
   {
     RenderLock lock;
     selectionPages.clear();
-    auto page = makeUniqueNoThrow<Page>();
-    if (!page) return;
+    const int lineH = answerLineHeight();
 
-    const int lineH = std::max(20, renderer.getLineHeight(fontId) + 4);
-    const int spaceW = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
-    const auto& lines = answerPages[currentPage];
-    uint32_t offset = 0;
+    // Every page of the answer, so a selection can run across them.
+    for (size_t pageIndex = 0; pageIndex < answerPages.size(); ++pageIndex) {
+      auto page = makeUniqueNoThrow<Page>();
+      if (!page) return;
+      const auto& lines = answerPages[pageIndex];
+      const int top = pageIndex == 0 ? quoteHeight() : 0;  // the quote sits above the first page
 
-    for (size_t row = 0; row < lines.size(); ++row) {
-      const std::string& line = lines[row];
-      if (line.empty()) continue;
+      for (size_t row = 0; row < lines.size(); ++row) {
+        std::vector<std::string> words;
+        std::vector<int16_t> positions;
+        std::vector<EpdFontFamily::Style> styles;
+        std::vector<TextBlock::SourceRange> ranges;
 
-      std::vector<std::string> words;
-      std::vector<int16_t> positions;
-      std::vector<EpdFontFamily::Style> styles;
-      std::vector<TextBlock::SourceRange> ranges;
+        // A style change inside a word makes two boxes with touching ranges,
+        // which the selection joins without a space.
+        for (const auto& span : lines[row].spans) {
+          const auto style = static_cast<EpdFontFamily::Style>(span.style);
+          int x = span.x;
+          size_t i = 0;
+          while (i < span.text.size()) {
+            size_t end = span.text.find(' ', i);
+            if (end == std::string::npos) end = span.text.size();
+            std::string w = span.text.substr(i, end - i);
+            if (!w.empty()) {
+              positions.push_back(static_cast<int16_t>(x));
+              x += renderer.getTextAdvanceX(fontId, w.c_str(), style);
+              words.push_back(std::move(w));
+              styles.push_back(style);
+              ranges.push_back({span.start + static_cast<uint32_t>(i), span.start + static_cast<uint32_t>(end)});
+            }
+            x += renderer.getSpaceWidth(fontId, style);
+            i = end + 1;
+          }
+        }
+        if (words.empty()) continue;
 
-      int x = 0;
-      size_t i = 0;
-      while (i < line.size()) {
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-        if (i >= line.size()) break;
-        const size_t start = i;
-        while (i < line.size() && line[i] != ' ' && line[i] != '\t') ++i;
-        std::string w = line.substr(start, i - start);
-        if (!words.empty()) x += spaceW;
-        positions.push_back(static_cast<int16_t>(x));
-        x += renderer.getTextAdvanceX(fontId, w.c_str(), EpdFontFamily::REGULAR);
-        words.push_back(std::move(w));
-        styles.push_back(EpdFontFamily::REGULAR);
-        ranges.push_back({offset + static_cast<uint32_t>(start), offset + static_cast<uint32_t>(i)});
+        BlockStyle bs;
+        auto block =
+            makeUniqueNoThrow<TextBlock>(words, positions, styles, std::vector<uint8_t>{}, std::vector<uint16_t>{}, bs,
+                                         std::vector<std::string>{}, std::vector<TextBlock::LinkSpan>{}, ranges);
+        if (!block || !block->valid()) continue;
+        auto elem = makeUniqueNoThrow<PageLine>(std::move(block), 0, static_cast<int16_t>(top + row * lineH));
+        if (elem) page->elements.push_back(std::move(elem));
       }
-      offset += static_cast<uint32_t>(line.size()) + 1;
-      if (words.empty()) continue;
-
-      BlockStyle bs;
-      auto block = makeUniqueNoThrow<TextBlock>(words, positions, styles, std::vector<uint8_t>{},
-                                                std::vector<uint16_t>{}, bs, std::vector<std::string>{},
-                                                std::vector<TextBlock::LinkSpan>{}, ranges);
-      if (!block || !block->valid()) continue;
-      auto elem = makeUniqueNoThrow<PageLine>(std::move(block), 0, static_cast<int16_t>(row * lineH));
-      if (elem) page->elements.push_back(std::move(elem));
+      selectionPages.push_back(std::move(page));
     }
-    if (page->elements.empty()) return;
-    selectionPages.push_back(std::move(page));
+    if (selectionPages[currentPage]->elements.empty()) return;
   }
 
   ClipSelectionActivity::Selection emptySel{};
   auto sel = makeUniqueNoThrow<ClipSelectionActivity>(renderer, mappedInput,
                                                       std::span<const std::unique_ptr<Page>>(selectionPages),
-                                                      kAnswerMarginX, kAnswerBodyTop, emptySel, touchX, touchY);
+                                                      answerArea().x, answerArea().y, emptySel, touchX, touchY);
   if (!sel) {
     RenderLock lock;
     selectionPages.clear();
     return;
   }
+  sel->allowAsk();
+  const auto page = static_cast<uint16_t>(currentPage);
+  sel->setInitialSelection({page, page, 0, 0, true});  // open on the page being read
   startActivityForResult(std::move(sel), [this](const ActivityResult& result) {
     RenderLock lock;
     selectionPages.clear();
@@ -906,6 +1035,8 @@ void LibrarianAskActivity::startAnswerSelection(const int touchX, const int touc
       pendingNestedLookup = clip.text;
     } else {
       pendingNestedAsk = clip.text;
+      pendingNestedStart = clip.startOffset;
+      pendingNestedEnd = clip.endOffset;
     }
   });
 }
@@ -951,11 +1082,33 @@ void LibrarianAskActivity::launchNestedLookup(const std::string& word) {
   startActivityForResult(std::move(defAct), [this](const ActivityResult&) { requestUpdate(); });
 }
 
-void LibrarianAskActivity::launchNestedAsk(const std::string& selection) {
+// The answer in the coordinates selections are reported in (markdown::Span::start).
+std::string LibrarianAskActivity::laidOutAnswer() const {
+  std::string text;
+  for (const auto& page : answerPages) {
+    for (const auto& line : page) {
+      for (const auto& span : line.spans) {
+        if (text.size() < span.start + span.text.size()) text.resize(span.start + span.text.size(), ' ');
+        text.replace(span.start, span.text.size(), span.text);
+      }
+    }
+  }
+  return text;
+}
+
+void LibrarianAskActivity::launchNestedAsk(const std::string& selection, const uint32_t start, const uint32_t end) {
   LibrarianAskContext nested = ctx;
   nested.selection = selection;
-  nested.contextBefore = "From Librarian's previous answer:\n" + utf8Head(answerText, 1500);
-  nested.contextAfter.clear();
+  const std::string answer = laidOutAnswer();
+  const bool placed = start <= end && end <= answer.size();
+  // Sent as the text around the highlight, so it must say that this is not the book. The server keeps the last
+  // 1600 bytes of contextBefore: the note and the answer text together stay under that.
+  nested.contextBefore =
+      "(The highlight is from your previous answer, not from the book. That answer was about this "
+      "passage of the book: \"" +
+      utf8Head(ctx.selection, 300) + "\")\n\nThe answer up to the highlight:\n" +
+      utf8Tail(placed ? answer.substr(0, start) : answer, 900);
+  nested.contextAfter = placed ? answer.substr(end) : std::string();
   auto ask = makeUniqueNoThrow<LibrarianAskActivity>(renderer, mappedInput, std::move(nested));
   if (!ask) {
     {
@@ -987,7 +1140,7 @@ void LibrarianAskActivity::loop() {
       s = std::move(pendingNestedAsk);
       pendingNestedAsk.clear();
     }
-    launchNestedAsk(s);
+    launchNestedAsk(s, pendingNestedStart, pendingNestedEnd);
     return;
   }
   if (toastUntilMs != 0 && millis() >= toastUntilMs) {
@@ -1007,83 +1160,53 @@ void LibrarianAskActivity::loop() {
   if (pendingFetch && phase == Phase::Loading) {
     pendingFetch = false;
     const std::string q = pendingQuestion;
-    askQuestion(q);
+    artMode() ? runArt() : askQuestion(q);
+    return;
+  }
+
+  if (phase == Phase::Art) {
+    loopArt();
     return;
   }
 
   if (phase == Phase::PickPrompt) {
-    if (bleCompanion.isConnected() != shownPhoneConnected) {
-      shownPhoneConnected = !shownPhoneConnected;
-      requestUpdate();
-    }
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      finish();
+      leaveSheet();
       return;
     }
-    if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
-        mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-      selectedPrompt = (selectedPrompt + kRowCount - 1) % kRowCount;
+    const Sheet sheet = computeSheet();
+    selectedPrompt = std::min(selectedPrompt, sheet.items() - 1);
+    const bool previous = mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                          mappedInput.wasReleased(MappedInputManager::Button::Left);
+    const bool next = mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                      mappedInput.wasReleased(MappedInputManager::Button::Right);
+    if (previous || next) {
+      if (cursorShown) selectedPrompt = (selectedPrompt + (next ? 1 : sheet.items() - 1)) % sheet.items();
+      cursorShown = true;
       requestUpdate();
       return;
     }
-    if (mappedInput.wasReleased(MappedInputManager::Button::Down) ||
-        mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-      selectedPrompt = (selectedPrompt + 1) % kRowCount;
-      requestUpdate();
-      return;
-    }
-    auto triggerRow = [this](int row) {
-      if (row < 0 || row >= kRowCount) return;
-      if (row < kVoiceRows) {
-        if (bleCompanion.isConnected()) {
-          startPhoneVoice();
-        } else {
-#ifndef SIMULATOR
-          if (wifiWasOffOnEntry && WiFi.getMode() != WIFI_MODE_NULL) {
-            WiFi.disconnect(true);
-            WiFi.mode(WIFI_OFF);
-          }
-          prewarmStarted = false;
-#endif
-          bleCompanion.wake();
-          {
-            RenderLock lock;
-            toastText = "Open Picco Companion on your iPhone";
-            toastUntilMs = millis() + 2500;
-          }
-          requestUpdate();
-        }
-        return;
-      }
-      const PromptPreset& preset = kPresets[row - kVoiceRows];
-      if (preset.prompt == nullptr) {
-        launchCustomQuestion("Ask Librarian");
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      if (cursorShown) {
+        activate(sheet, selectedPrompt);
       } else {
-        setLoadingState(bleCompanion.isConnected()         ? "Asking via iPhone..."
-                        : (WiFi.status() == WL_CONNECTED) ? "Asking Librarian..."
-                                                          : "Connecting to Wi-Fi...",
-                        true, preset.prompt);
+        cursorShown = true;
         requestUpdate();
       }
-    };
-    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-      triggerRow(selectedPrompt);
       return;
     }
     int tx = 0, ty = 0;
     if (mappedInput.wasScreenTapped(tx, ty)) {
-      const auto l = computePromptLayout();
-      if (tx < l.cardX || tx > l.cardX + l.cardW || ty < l.cardY || ty > l.cardY + l.cardH) {
-        finish();
+      if (ty < sheet.top) {
+        leaveSheet();
         return;
       }
-      if (ty >= l.listTop && ty < l.listTop + kRowCount * l.rowH) {
-        triggerRow((ty - l.listTop) / l.rowH);
-        return;
-      }
-      if (ty >= l.listTop + kRowCount * l.rowH) {
-        finish();
-        return;
+      for (int item = 0; item < sheet.items(); ++item) {
+        const Rect r = sheet.cell(item);
+        if (tx >= r.x && tx < r.x + r.width && ty >= r.y && ty < r.y + r.height) {
+          activate(sheet, item);
+          break;
+        }
       }
     }
     return;
@@ -1091,9 +1214,14 @@ void LibrarianAskActivity::loop() {
 
   if (phase == Phase::Error) {
     int tx = 0, ty = 0;
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
-        mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(tx, ty)) {
+    const bool canRetry = !pendingQuestion.empty();
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      canRetry ? retryQuestion() : finish();
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
       finish();
+    } else if (mappedInput.wasScreenTapped(tx, ty)) {
+      const Rect r = errorKey(true);
+      canRetry&& tx >= r.x&& ty >= r.y ? retryQuestion() : finish();
     }
     return;
   }
@@ -1107,7 +1235,7 @@ void LibrarianAskActivity::loop() {
     int lx = 0, ly = 0;
     if (SETTINGS.touchReaderControls && mappedInput.wasScreenLongPress(lx, ly)) {
       const int screenH = renderer.getScreenHeight();
-      if (ly >= kAnswerHeaderH && ly < screenH - kAnswerFooterH) {
+      if (ly >= answerArea().y && ly < screenH - kFollowUpTapH) {
         haptic_feedback::touchAction(true);
         startAnswerSelection(lx, ly);
         return;
@@ -1134,93 +1262,76 @@ void LibrarianAskActivity::loop() {
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-      launchCustomQuestion("Follow up");
+      showFollowUp();
       return;
     }
     int tx = 0, ty = 0;
     if (mappedInput.wasScreenTapped(tx, ty)) {
-      const int screenW = renderer.getScreenWidth();
-      const int screenH = renderer.getScreenHeight();
-      if (ty >= screenH - 72) {
-        const int third = screenW / 3;
-        if (tx < third) {
-          if (currentPage > 0) {
-            --currentPage;
-            requestUpdate();
-          } else {
-            finish();
-          }
-        } else if (tx < third * 2) {
-          launchCustomQuestion("Follow up");
+      if (ty >= renderer.getScreenHeight() - kFollowUpTapH) {
+        if (tx < renderer.getScreenWidth() / 2) {
+          finish();
         } else {
-          if (currentPage + 1 < pageCount) {
-            ++currentPage;
-            requestUpdate();
-          } else {
-            finish();
-          }
+          showFollowUp();
         }
-      } else if (tx < screenW / 3 && currentPage > 0) {
-        --currentPage;
-        requestUpdate();
-      } else if (tx > (screenW * 2) / 3 && currentPage + 1 < pageCount) {
+      } else if (tx < renderer.getScreenWidth() / 3) {
+        if (currentPage > 0) {
+          --currentPage;
+          requestUpdate();
+        }
+      } else if (currentPage + 1 < pageCount) {
         ++currentPage;
         requestUpdate();
-      } else if (ty < 60) {
-        finish();
       }
     }
   }
 }
 
 void LibrarianAskActivity::renderPromptPicker() {
-  renderer.clearScreen();
-  const auto l = computePromptLayout();
-
-  renderer.fillRoundedRect(l.cardX + 4, l.cardY + 4, l.cardW, l.cardH, 10, Color::Black);
-  renderer.fillRoundedRect(l.cardX, l.cardY, l.cardW, l.cardH, 10, Color::White);
-  renderer.drawRoundedRect(l.cardX, l.cardY, l.cardW, l.cardH, 2, 10, true);
-
-  renderer.drawText(UI_12_FONT_ID, l.cardX + 20, l.cardY + 14, "ASK LIBRARIAN", true, EpdFontFamily::BOLD);
-
-  std::string preview = "\"" + utf8Head(ctx.selection, 120) + "\"";
-  for (char& c : preview) {
-    if (c == '\n' || c == '\r') c = ' ';
+  if (!turns.empty()) {
+    renderer.clearScreen();
+    drawAnswerPage();
+  } else if (backdrop) {
+    memcpy(renderer.getFrameBuffer(), backdrop.get(), renderer.getBufferSize());
+  } else {
+    renderer.clearScreen();
   }
-  auto snippetLines = renderer.wrappedText(UI_10_FONT_ID, preview.c_str(), l.cardW - 40, l.snippetLines);
-  int sy = l.cardY + 44;
-  for (const auto& line : snippetLines) {
-    renderer.drawText(UI_10_FONT_ID, l.cardX + 20, sy, line.c_str(), true);
-    sy += renderer.getLineHeight(UI_10_FONT_ID) + 2;
-  }
-
-  renderer.fillRect(l.cardX + 16, l.listTop - 6, l.cardW - 32, 1, true);
-
-  for (int i = 0; i < kRowCount; ++i) {
-    const int ry = l.listTop + i * l.rowH;
-    const bool sel = (i == selectedPrompt);
-    const int padY = (l.rowH >= 52) ? 4 : 3;
-    renderer.fillRoundedRect(l.cardX + 14, ry + padY, l.cardW - 28, l.rowH - padY * 2, 8,
-                             sel ? Color::Black : Color::White);
-    renderer.drawRoundedRect(l.cardX + 14, ry + padY, l.cardW - 28, l.rowH - padY * 2, 1, 8, true);
-    const int textY = ry + (l.rowH - renderer.getLineHeight(UI_12_FONT_ID)) / 2;
-    const char* label = nullptr;
-    if (i < kVoiceRows) {
-      label = bleCompanion.isConnected() ? "Voice (Phone Mic)" : "Voice (Phone Mic) · not connected";
-    } else {
-      label = kPresets[i - kVoiceRows].label;
-    }
-    renderer.drawText(UI_12_FONT_ID, l.cardX + 28, textY, label, !sel);
-  }
-
-  const int footerTop = l.listTop + kRowCount * l.rowH;
-  const int footerH = (l.cardY + l.cardH) - footerTop;
-  const char* footerLbl = toastText.empty() ? "Cancel" : toastText.c_str();
-  const int cw = renderer.getTextWidth(UI_10_FONT_ID, footerLbl);
-  const int cy = footerTop + (footerH - renderer.getLineHeight(UI_10_FONT_ID)) / 2;
-  renderer.drawText(UI_10_FONT_ID, l.cardX + (l.cardW - cw) / 2, cy, footerLbl, true);
-
+  drawSheet();
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+}
+
+// A rule and a grab handle like the reader menu's sheet, then the prompt keys over the "Ask" band.
+void LibrarianAskActivity::drawSheet() {
+  const Sheet sheet = computeSheet();
+  selectedPrompt = std::min(selectedPrompt, sheet.items() - 1);
+  const int screenW = renderer.getScreenWidth();
+
+  renderer.fillRect(0, sheet.top, screenW, renderer.getScreenHeight() - sheet.top, false);
+  renderer.fillRect(0, sheet.top, screenW, 4, true);
+  renderer.fillRoundedRect((screenW - kSheetGrabberW) / 2, sheet.top + 14, kSheetGrabberW, kSheetGrabberH, 2,
+                           Color::Black);
+
+  for (int i = 0; i < sheet.items(); ++i) {
+    const Rect r = sheet.cell(i);
+    const bool selected = cursorShown && i == selectedPrompt;
+    const bool ask = i == sheet.promptCount;
+    if (i >= sheet.promptCount) {
+      renderer.fillRect(r.x, r.y, r.width, selected ? separate_key::kCursorBorder : separate_key::kBorder, true);
+      if (!ask) {
+        renderer.fillRect(r.x, r.y, separate_key::kBorder, r.height, true);  // the divider
+        separate_key::drawMicrophone(renderer, r);
+        continue;
+      }
+    } else {
+      separate_key::drawOutline(renderer, r, selected);
+    }
+    // The band's furniture lines up with the keys above.
+    const Rect inner = ask ? Rect{r.x + kSheetMargin, r.y, r.width - 2 * kSheetMargin, r.height} : r;
+    char number[4];
+    std::snprintf(number, sizeof(number), "%d", i + 1);
+    renderer.drawText(SMALL_FONT_ID, inner.x + kKeyPad, inner.y + 8, number, true);
+    separate_key::drawMark(renderer, inner, ask ? KeyMark::Square : sheet.prompts[i]->mark);
+    separate_key::drawLabel(renderer, inner, ask ? tr(STR_ASK_OWN) : I18N.get(sheet.prompts[i]->label));
+  }
 }
 
 void LibrarianAskActivity::renderPhoneWait() {
@@ -1236,16 +1347,10 @@ void LibrarianAskActivity::renderPhoneWait() {
   int y = 28;
   centered(UI_12_FONT_ID, y, statusText.c_str());
   y += renderer.getLineHeight(UI_12_FONT_ID) + 12;
-  if (phone.voice && !phone.submitted) {
-    centered(UI_10_FONT_ID, y, "Speak your question");
-    y += lineH;
-    centered(UI_10_FONT_ID, y, "(Tap/Confirm to send, Back to cancel)");
-  } else {
-    centered(UI_10_FONT_ID, y, "Relayed by iPhone, no Wi-Fi needed");
-  }
+  centered(UI_10_FONT_ID, y, "Relayed by iPhone, no Wi-Fi needed");
   y += lineH + 14;
 
-  const std::string& question = phone.voice ? phone.transcript : phone.question;
+  const std::string& question = phone.question;
   if (!question.empty()) {
     const std::string quoted = "\"" + utf8Head(question, 300) + "\"";
     for (const auto& line : renderer.wrappedText(UI_10_FONT_ID, quoted.c_str(), textW, 3)) {
@@ -1257,15 +1362,16 @@ void LibrarianAskActivity::renderPhoneWait() {
 
   const int bottom = screenH - kPhoneCancelH;
   if (!phone.preview.empty() && bottom - y >= lineH) {
-    // The newest text matters: wrap the tail and keep the last lines that fit.
-    std::string tail = cleanMarkdown(utf8Tail(phone.preview, 700));
-    for (char& c : tail) {
-      if (c == '\n') c = ' ';
-    }
-    const auto lines = renderer.wrappedText(UI_10_FONT_ID, tail.c_str(), textW, 24);
+    // The newest text matters: lay out the tail and keep the last lines that fit.
+    const std::string tail = utf8Tail(phone.preview, 700);
+    renderer.ensureSdCardFontReady(UI_10_FONT_ID, tail.c_str(), 0x0F);
+    const auto lines = markdown::layout(tail, textW, textMetrics(UI_10_FONT_ID));
     const size_t fit = static_cast<size_t>((bottom - y) / lineH);
     for (size_t i = lines.size() > fit ? lines.size() - fit : 0; i < lines.size(); ++i) {
-      renderer.drawText(UI_10_FONT_ID, kAnswerMarginX, y, lines[i].c_str(), true);
+      for (const auto& span : lines[i].spans) {
+        renderer.drawText(UI_10_FONT_ID, kAnswerMarginX + span.x, y, span.text.c_str(), true,
+                          static_cast<EpdFontFamily::Style>(span.style));
+      }
       y += lineH;
     }
   }
@@ -1290,36 +1396,59 @@ void LibrarianAskActivity::renderLoading() {
   const int screenH = renderer.getScreenHeight();
   const int w = renderer.getTextWidth(UI_12_FONT_ID, statusText.c_str());
   renderer.drawText(UI_12_FONT_ID, (screenW - w) / 2, screenH / 2 - 24, statusText.c_str(), true, EpdFontFamily::BOLD);
-  const char* sub = "Claude Sonnet 5.6 · whole-book context";
+  const char* sub = "Claude Sonnet 5.6";
   const int sw = renderer.getTextWidth(UI_10_FONT_ID, sub);
   renderer.drawText(UI_10_FONT_ID, (screenW - sw) / 2, screenH / 2 + 10, sub, true);
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+}
+
+// The answer set like a book page, over keys to leave or to follow up.
+void LibrarianAskActivity::drawAnswerPage() {
+  const Rect area = answerArea();
+  const int lineH = answerLineHeight();
+  const int screenW = renderer.getScreenWidth();
+  int y = area.y;
+  if (currentPage == 0 && !quoteLines.empty()) {
+    renderer.fillRect(area.x, y, kQuoteRuleW, static_cast<int>(quoteLines.size()) * lineH, true);
+    for (const auto& line : quoteLines) {
+      renderer.drawText(fontId, area.x + kQuoteIndent, y, line.c_str(), true, EpdFontFamily::ITALIC);
+      y += lineH;
+    }
+    y = area.y + quoteHeight();
+  }
+  if (currentPage >= 0 && currentPage < static_cast<int>(answerPages.size())) {
+    for (const auto& line : answerPages[currentPage]) {
+      for (const auto& span : line.spans) {
+        renderer.drawText(fontId, area.x + span.x, y, span.text.c_str(), true,
+                          static_cast<EpdFontFamily::Style>(span.style));
+      }
+      y += lineH;
+    }
+  }
+
+  // Visible ways out and on: the board has no Back button, and gestures are easy to miss.
+  const int buttonW = (screenW - 2 * kSheetMargin - kKeyGap) / 2;
+  const int buttonY = renderer.getScreenHeight() - kKeyH - kSheetMargin;
+  const auto button = [&](const int x, const char* label) {
+    separate_key::drawOutline(renderer, Rect{x, buttonY, buttonW, kKeyH}, false);
+    separate_key::drawLabel(renderer, Rect{x, buttonY, buttonW, kKeyH}, label);
+  };
+  button(kSheetMargin, tr(STR_DONE));
+  button(screenW - kSheetMargin - buttonW, "Follow up");
+  if (answerPages.size() > 1) {
+    char page[24];
+    std::snprintf(page, sizeof(page), "%d / %d", currentPage + 1, static_cast<int>(answerPages.size()));
+    const int w = renderer.getTextWidth(UI_10_FONT_ID, page);
+    renderer.drawText(UI_10_FONT_ID, (screenW - w) / 2, buttonY - renderer.getLineHeight(UI_10_FONT_ID) - 6, page,
+                      true);
+  }
 }
 
 void LibrarianAskActivity::renderAnswer() {
   renderer.clearScreen();
   const int screenW = renderer.getScreenWidth();
   const int screenH = renderer.getScreenHeight();
-
-  // Header
-  renderer.drawText(UI_12_FONT_ID, kAnswerMarginX, 16, "LIBRARIAN", true, EpdFontFamily::BOLD);
-  char pg[24];
-  std::snprintf(pg, sizeof(pg), "%d / %d", currentPage + 1, static_cast<int>(answerPages.size()));
-  const int pgW = renderer.getTextWidth(UI_10_FONT_ID, pg);
-  renderer.drawText(UI_10_FONT_ID, screenW - kAnswerMarginX - pgW, 18, pg, true);
-  renderer.fillRect(kAnswerMarginX, 48, screenW - kAnswerMarginX * 2, 1, true);
-
-  // Body lines
-  const int lineH = std::max(20, renderer.getLineHeight(fontId) + 4);
-  int y = kAnswerBodyTop;
-  if (currentPage >= 0 && currentPage < static_cast<int>(answerPages.size())) {
-    for (const auto& line : answerPages[currentPage]) {
-      if (!line.empty()) {
-        renderer.drawText(fontId, kAnswerMarginX, y, line.c_str(), true);
-      }
-      y += lineH;
-    }
-  }
+  drawAnswerPage();
 
   // Optional transient toast (e.g. dictionary word not found)
   if (!toastText.empty()) {
@@ -1331,25 +1460,6 @@ void LibrarianAskActivity::renderAnswer() {
     renderer.fillRoundedRect(bx, by, boxW, boxH, 8, Color::Black);
     renderer.drawText(UI_10_FONT_ID, bx + (boxW - tw) / 2, by + (boxH - renderer.getLineHeight(UI_10_FONT_ID)) / 2,
                       toastText.c_str(), false);
-  }
-
-  // Bottom bar
-  const int barY = screenH - 64;
-  renderer.fillRect(kAnswerMarginX, barY - 6, screenW - kAnswerMarginX * 2, 1, true);
-  const int btnW = (screenW - kAnswerMarginX * 2 - 20) / 3;
-  const int btnH = 44;
-  const char* leftLbl = (currentPage > 0) ? "< Prev" : "Done";
-  const char* midLbl = "Follow up";
-  const char* rightLbl = (currentPage + 1 < static_cast<int>(answerPages.size())) ? "Next >" : "Done";
-  const char* labels[3] = {leftLbl, midLbl, rightLbl};
-  for (int i = 0; i < 3; ++i) {
-    const int bx = kAnswerMarginX + i * (btnW + 10);
-    const bool accent = (i == 1);
-    renderer.fillRoundedRect(bx, barY + 4, btnW, btnH, 8, accent ? Color::Black : Color::White);
-    renderer.drawRoundedRect(bx, barY + 4, btnW, btnH, 1, 8, true);
-    const int tw = renderer.getTextWidth(UI_10_FONT_ID, labels[i]);
-    const int ty = barY + 4 + (btnH - renderer.getLineHeight(UI_10_FONT_ID)) / 2;
-    renderer.drawText(UI_10_FONT_ID, bx + (btnW - tw) / 2, ty, labels[i], !accent);
   }
 
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
@@ -1367,9 +1477,12 @@ void LibrarianAskActivity::renderError() {
     renderer.drawText(UI_10_FONT_ID, marginX, y, l.c_str(), true);
     y += renderer.getLineHeight(UI_10_FONT_ID) + 6;
   }
-  const char* hint = "Tap anywhere to return";
-  const int hw = renderer.getTextWidth(UI_10_FONT_ID, hint);
-  renderer.drawText(UI_10_FONT_ID, (screenW - hw) / 2, screenH - 72, hint, true);
+  const auto key = [this](const Rect& r, const char* label) {
+    separate_key::drawOutline(renderer, r, false);
+    separate_key::drawLabel(renderer, r, label);
+  };
+  key(errorKey(false), tr(STR_DONE));
+  if (!pendingQuestion.empty()) key(errorKey(true), tr(STR_RETRY));
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }
 
@@ -1387,5 +1500,142 @@ void LibrarianAskActivity::render(RenderLock&&) {
     case Phase::Error:
       renderError();
       break;
+    case Phase::Art:
+      renderArt();
+      break;
   }
+}
+
+// ---- Lock-screen art
+
+namespace {
+constexpr uint32_t kArtPollMs = 10000;
+constexpr uint32_t kArtWaitMs = 4 * 60 * 1000;
+}  // namespace
+
+void LibrarianAskActivity::loopArt() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    finish();
+    return;
+  }
+  int tx = 0, ty = 0;
+  const bool tapped = mappedInput.wasScreenTapped(tx, ty);
+  const Rect change = errorKey(true);
+  const Rect latest = errorKey(false);
+  if (tapped && ty >= change.y) {
+    if (tx >= change.x) {
+      launchArtChange();
+    } else if (tx < latest.x + latest.width) {
+      artChanging = false;
+      setLoadingState("Fetching...", true, "art");
+      requestUpdate();
+    }
+    return;
+  }
+  if (tapped && ty < 64) {
+    finish();
+    return;
+  }
+
+  if (artPollUntilMs == 0 || static_cast<int32_t>(millis() - artNextPollMs) < 0) return;
+  std::string url, token;
+  auto result = librarianArt::Result::Failed;
+  if (loadConfig(url, token)) {
+    result = librarianArt::fetch(url, token, ctx.artBookPath, ctx.bookTitle, ctx.bookAuthor);
+  }
+  artNextPollMs = millis() + kArtPollMs;
+  const bool arrived = result == librarianArt::Result::Updated;
+  if (arrived || static_cast<int32_t>(millis() - artPollUntilMs) >= 0) {
+    RenderLock lock;
+    artPollUntilMs = 0;
+    artStatus = arrived ? "Here it is." : "Not ready yet. Try Latest later.";
+    requestUpdate();
+  }
+}
+
+void LibrarianAskActivity::launchArtChange() {
+  auto kb = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "What should change?", "", 0,
+                                                     InputType::Text, /*dictation=*/true,
+                                                     /*speculativeWifi=*/wifiWasOffOnEntry, /*askByVoice=*/false);
+  if (!kb) {
+    setErrorState("Out of memory opening keyboard.");
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(kb), [this](const ActivityResult& result) {
+    if (!result.isCancelled) {
+      artNote = std::get<KeyboardResult>(result.data).text;  // empty asks for a fresh one
+      artChanging = true;
+      setLoadingState("Sending...", true, "art");
+    }
+    requestUpdate();
+  });
+}
+
+void LibrarianAskActivity::runArt() {
+  requestUpdateAndWait();
+  const auto back = [this](const char* status) {
+    {
+      RenderLock lock;
+      phase = Phase::Art;
+      artStatus = status;
+    }
+    requestUpdate();
+  };
+  std::string url, token;
+  if (!loadConfig(url, token)) return back("Librarian is not set up.");
+  if (WiFi.status() != WL_CONNECTED && !ensureWifiConnected()) return back("Could not connect to Wi-Fi.");
+
+  if (artChanging) {
+    if (!librarianArt::requestChange(url, token, ctx.bookTitle, ctx.bookAuthor, artNote)) {
+      return back("Request failed. Is this book in your library?");
+    }
+    // Take what is there now first, so only the redrawn one counts as arriving.
+    librarianArt::fetch(url, token, ctx.artBookPath, ctx.bookTitle, ctx.bookAuthor);
+    artPollUntilMs = millis() + kArtWaitMs;
+    artNextPollMs = millis() + kArtPollMs;
+    return back("Drawing. This takes a few minutes.");
+  }
+  switch (librarianArt::fetch(url, token, ctx.artBookPath, ctx.bookTitle, ctx.bookAuthor)) {
+    case librarianArt::Result::Updated:
+      return back("Updated.");
+    case librarianArt::Result::Unchanged:
+      return back("Already the latest.");
+    case librarianArt::Result::None:
+      return back("None drawn yet.");
+    default:
+      return back("Could not fetch it.");
+  }
+}
+
+void LibrarianAskActivity::renderArt() {
+  renderer.clearScreen();
+  const int screenW = renderer.getScreenWidth();
+  const int screenH = renderer.getScreenHeight();
+  const std::string heading = std::string("< ") + tr(STR_LOCK_ART);
+  renderer.drawText(UI_12_FONT_ID, kSheetMargin, 24, heading.c_str(), true, EpdFontFamily::BOLD);
+
+  const int side = std::min(300, std::min(screenW, screenH - 2 * kKeyH));
+  const int y = std::max(56, (screenH - side) / 2 - 40);
+  bool drawn = false;
+  HalFile file;
+  if (Storage.openFileForRead("ART", librarianArt::sidecarPath(ctx.artBookPath), file)) {
+    Bitmap bitmap(file);
+    if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+      drawn = renderer.drawBitmap1Bit(bitmap, (screenW - side) / 2, y, side, side);
+    }
+  }
+  const auto centered = [this, screenW](const int textY, const char* text) {
+    renderer.drawText(UI_10_FONT_ID, (screenW - renderer.getTextWidth(UI_10_FONT_ID, text)) / 2, textY, text, true);
+  };
+  if (!drawn) centered(y + side / 2, "No art for this book yet");
+  if (!artStatus.empty()) centered(std::min(y + side + 16, screenH - kKeyH - kSheetMargin - 32), artStatus.c_str());
+
+  const auto key = [this](const Rect& r, const char* label) {
+    separate_key::drawOutline(renderer, r, false);
+    separate_key::drawLabel(renderer, r, label);
+  };
+  key(errorKey(false), "Latest");
+  key(errorKey(true), "Change...");
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }

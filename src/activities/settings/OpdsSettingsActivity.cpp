@@ -112,7 +112,8 @@ void OpdsSettingsActivity::handleSelection() {
       }
     };
     startActivityForResult(std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_SERVER_NAME),
-                                                                   editServer.name, 63, InputType::Text),
+                                                                   editServer.name, 63, InputType::Text,
+                                                                   /*dictation=*/true),
                            handler);
   } else if (nav.selected == 1) {
     // Server URL
@@ -139,7 +140,8 @@ void OpdsSettingsActivity::handleSelection() {
       }
     };
     startActivityForResult(std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_USERNAME),
-                                                                   editServer.username, 63, InputType::Text),
+                                                                   editServer.username, 63, InputType::Text,
+                                                                   /*dictation=*/true),
                            handler);
   } else if (nav.selected == 3) {
     // Password

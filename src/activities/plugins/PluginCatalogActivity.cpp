@@ -27,6 +27,7 @@
 #include "CrossPointSettings.h"
 #include "DessenAppActivity.h"
 #include "MappedInputManager.h"
+#include "SilentRestart.h"
 #include "activities/reader/DictionaryDefinitionActivity.h"  // plain-text README viewer
 #include "activities/settings/PluginHubInstallActivity.h"
 #include "activities/util/ConfirmationActivity.h"
@@ -592,8 +593,11 @@ std::string PluginCatalogActivity::downloadDir() const {
 }
 
 PluginCatalogActivity::PluginCatalogActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                             const bool rootMode)
-    : CatalogActivity("PluginCatalog", renderer, mappedInput, /*wantsTouchLongPress=*/true), rootMode(rootMode) {}
+                                             const bool rootMode, std::string openPlugin, const bool syncNew)
+    : CatalogActivity("PluginCatalog", renderer, mappedInput, /*wantsTouchLongPress=*/true),
+      rootMode(rootMode),
+      openPlugin(std::move(openPlugin)),
+      syncNew(syncNew) {}
 
 PluginCatalogActivity::~PluginCatalogActivity() = default;
 
@@ -604,6 +608,12 @@ int PluginCatalogActivity::apiRequest(const pluginhttp::RequestSpec& req, String
 void PluginCatalogActivity::onEnter() {
   CatalogActivity::onEnter();
   enterPluginPicker();
+  if (openPlugin.empty()) return;
+  for (size_t i = 0; i < installedPlugins.size(); ++i) {
+    if (installedPlugins[i].name != openPlugin || installedPlugins[i].manifestPath.empty()) continue;
+    activateIndex(static_cast<int>(i) + (showPluginHubInstallRow ? 1 : 0));
+    break;
+  }
 }
 
 void PluginCatalogActivity::enterPluginPicker() {
@@ -731,7 +741,13 @@ void PluginCatalogActivity::enterCatalog() {
 // Leaving the open catalog (Back at its root, or Back out of an error /
 // sign-in screen): return to the plugin picker. Wi-Fi stays up so the next
 // pick connects instantly; onExit tears it down when the activity ends.
-void PluginCatalogActivity::exitCatalog() { enterPluginPicker(); }
+void PluginCatalogActivity::exitCatalog() {
+  if (!openPlugin.empty()) {
+    activityManager.goToArticles();
+    return;
+  }
+  enterPluginPicker();
+}
 
 void PluginCatalogActivity::resetBrowse() {
   items.clear();
@@ -789,10 +805,73 @@ void PluginCatalogActivity::onExit() {
   items.clear();
   session.reset();  // drop browse TLS before Wi-Fi teardown
   Storage.remove(BROWSE_TMP_PATH);
+  // Opened from Articles: the Wi-Fi cleanup restart must land back there, not on Home.
+  if (!openPlugin.empty() && WiFi.getMode() != WIFI_MODE_NULL) {
+    Activity::onExit();
+    WiFi.disconnect(false);
+    delay(30);
+    silentRestartToArticles();
+    return;
+  }
   CatalogActivity::onExit();
 }
 
+void PluginCatalogActivity::syncNewItems() {
+  if (manifest.browseLists.empty() || manifest.isBundle()) {
+    fail(StrId::STR_PLUGIN_MANIFEST_INVALID);
+    return;
+  }
+  currentList = 0;  // the manifest's first list (Readeck: Unread)
+  std::vector<Item> wanted;
+  for (int p = 1; p <= SYNC_PAGES; ++p) {
+    beginLoading();
+    page = p;
+    if (!fetchBrowseResponse() || !parseBrowseResponse()) return;  // failure or sign-in is on screen
+    const std::string dir = downloadDir();
+    RenderLock lock;
+    for (auto& item : items) {
+      const std::string dest =
+          dir + "/" + StringUtils::sanitizeFilenamePreservingExtension(substituted(manifest.filenameTpl, &item));
+      if (!item.isDir && !Storage.exists(dest.c_str())) wanted.push_back(std::move(item));
+    }
+    releaseRows();
+    items.clear();
+    if (!hasMore) break;
+  }
+
+  size_t failed = 0;
+  for (const auto& item : wanted) {
+    beginDownload(item.title);
+    requestUpdateAndWait();
+    downloadFailure.clear();
+    session.reset();
+    const auto result = downloadBook(item);
+    if (result == HttpDownloader::ABORTED) {
+      if (goHomeAfterCancel) {
+        onGoHome();
+        return;
+      }
+      break;
+    }
+    if (result != HttpDownloader::OK) ++failed;
+  }
+  if (failed > 0 && failed == wanted.size()) {
+    fail(StrId::STR_DOWNLOAD_FAILED, downloadFailure);
+    return;
+  }
+  activityManager.goToArticles();
+}
+
 void PluginCatalogActivity::startBrowse() {
+  if (syncNew) {
+    loadConfig();
+    if (!loadToken() && manifest.hasDeviceCode()) {
+      beginAuth();
+      return;
+    }
+    syncNewItems();
+    return;
+  }
   const bool needsListIndex = !manifest.browseListsUrl.empty() && !listIndexLoaded;
   const bool needsListAuth = needsListIndex || wantsListPicker();
   if (needsListAuth) {
@@ -1491,6 +1570,8 @@ HttpDownloader::DownloadError PluginCatalogActivity::downloadBook(const Item& it
     return downloadFile(pluginhttp::escapeUrl(fileUrl), dest, substituted(manifest.dlUser, &item),
                         substituted(manifest.dlPass, &item), fileHeaders);
   };
+  // Sync never re-fetches a saved copy, which would reset its reading position (two items can share a filename).
+  if (syncNew && !manifest.sidecarPath.empty() && Storage.exists(dest.c_str())) return HttpDownloader::OK;
   session.reset();  // free browse TLS before the large file GET
   auto result = fetchFile();
   // A GET with the catalog's token templates gets one mint-and-retry when an
@@ -1603,7 +1684,9 @@ bool PluginCatalogActivity::handleCustomInput() {
 }
 
 void PluginCatalogActivity::retryBrowse() {
-  if (state == State::NO_TOKEN && manifest.hasDeviceCode()) {
+  if (syncNew && !(state == State::NO_TOKEN && manifest.hasDeviceCode())) {
+    startBrowse();
+  } else if (state == State::NO_TOKEN && manifest.hasDeviceCode()) {
     beginAuth();
   } else if ((!manifest.browseListsUrl.empty() && !listIndexLoaded) || wantsListPicker()) {
     startBrowse();

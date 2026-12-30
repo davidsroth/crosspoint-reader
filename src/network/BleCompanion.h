@@ -3,14 +3,16 @@
 #include <cstdint>
 #include <string>
 
-// Phone companion link: a NimBLE GATT peripheral speaking the Picco BLE Companion Protocol v1
-// (picco-hacking/docs/ble-companion-protocol.md). Built only with FREEINK_PICCO_BLE_COMPANION;
+// Phone companion link: a NimBLE GATT peripheral speaking the Picco BLE Companion Protocol v2
+// (picco-hacking/docs/ble-companion-protocol-v2.md). Built only with FREEINK_PICCO_BLE_COMPANION;
 // every other build, the simulator included, gets the no-op stubs at the end of this file.
 //
 // Threads: every call runs on the main loop, except yieldRadio(), which any task may call.
 // NimBLE callbacks only reassemble chunks; poll() does the rest.
 //
-// The link is neither paired nor encrypted (protocol v1 defines no security).
+// One bonded phone (LE Secure Connections, passkey), which must also prove it holds the key sent
+// at pairing before any message is accepted. The radio runs only with a paired phone or while
+// pairing.
 #if defined(FREEINK_PICCO_BLE_COMPANION) && !defined(SIMULATOR)
 #define BLE_COMPANION_ENABLED 1
 #else
@@ -26,8 +28,25 @@ struct BleAskEvent {
 };
 
 struct BleKeyboardEvent {
+  std::string id;  // set for dictated text: the dictate_start it answers
   std::string text;
   bool submit = false;
+};
+
+struct BlePairStatus {
+  enum class State : uint8_t {
+    Off,         // not pairing
+    Starting,    // radio not up yet
+    PageTurner,  // blocked: the BLE page turner has the radio
+    Waiting,     // advertising, or a phone is connecting
+    Passkey,     // show `passkey`
+    Securing,    // key sent, show `code`; waiting for the phone to authenticate
+    Paired,      // show `code` until the screen is left: the phone asks the user to match it now
+    Expired,
+  };
+  State state = State::Off;
+  uint32_t passkey = 0;
+  uint32_t code = 0;  // confirmation code, the same one the phone shows
 };
 
 class BleCompanion {
@@ -47,22 +66,31 @@ class BleCompanion {
 
   // The radio is up (advertising or connected): light sleep must not run.
   bool isActive() const;
-  // A phone is connected and subscribed to notifications.
+  // The paired phone is connected and authenticated.
   bool isConnected() const;
+
+  // Pairing is possible only between these two calls, and for at most two minutes.
+  void startPairing();
+  void stopPairing();
+  BlePairStatus pairStatus() const;
+  bool hasPairedPhone() const;
+  void forgetPhone();
+  // keyboard_text is accepted only while a keyboard is open; it is never kept for a later one.
+  void setKeyboardOpen(bool open);
 
   void setCurrentBook(const std::string& title, const std::string& author, float progress);
 
   std::string nextRequestId(char prefix);
   bool sendAsk(const std::string& id, const std::string& payloadJson);
   bool sendAskCancel(const std::string& id);
-  bool sendVoiceStart(const std::string& id, const std::string& payloadJson);
+  // The phone only transcribes; the text comes back as keyboard_text with this id.
+  bool sendDictateStart(const std::string& id);
   bool sendVoiceStop(const std::string& id);
   bool sendVoiceCancel(const std::string& id);
 
   bool popAskEvent(BleAskEvent& out);
   void clearAskEvents();
   bool popKeyboardEvent(BleKeyboardEvent& out);
-  void clearKeyboardEvents();
   // True once after the phone pushed a new weather reading.
   bool takeWeatherUpdate();
 };
@@ -78,16 +106,21 @@ inline void BleCompanion::yieldRadio() {}
 inline void BleCompanion::wake() {}
 inline bool BleCompanion::isActive() const { return false; }
 inline bool BleCompanion::isConnected() const { return false; }
+inline void BleCompanion::startPairing() {}
+inline void BleCompanion::stopPairing() {}
+inline BlePairStatus BleCompanion::pairStatus() const { return {}; }
+inline bool BleCompanion::hasPairedPhone() const { return false; }
+inline void BleCompanion::forgetPhone() {}
+inline void BleCompanion::setKeyboardOpen(bool) {}
 inline void BleCompanion::setCurrentBook(const std::string&, const std::string&, float) {}
 inline std::string BleCompanion::nextRequestId(char) { return {}; }
 inline bool BleCompanion::sendAsk(const std::string&, const std::string&) { return false; }
 inline bool BleCompanion::sendAskCancel(const std::string&) { return false; }
-inline bool BleCompanion::sendVoiceStart(const std::string&, const std::string&) { return false; }
+inline bool BleCompanion::sendDictateStart(const std::string&) { return false; }
 inline bool BleCompanion::sendVoiceStop(const std::string&) { return false; }
 inline bool BleCompanion::sendVoiceCancel(const std::string&) { return false; }
 inline bool BleCompanion::popAskEvent(BleAskEvent&) { return false; }
 inline void BleCompanion::clearAskEvents() {}
 inline bool BleCompanion::popKeyboardEvent(BleKeyboardEvent&) { return false; }
-inline void BleCompanion::clearKeyboardEvents() {}
 inline bool BleCompanion::takeWeatherUpdate() { return false; }
 #endif

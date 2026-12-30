@@ -9,8 +9,7 @@ source = (ROOT / "src/activities/reader/ClipSelectionActivity.cpp").read_text()
 reader_source = (ROOT / "src/activities/reader/EpubReaderActivity.cpp").read_text()
 header = (ROOT / "src/activities/reader/ClipSelectionActivity.h").read_text()
 word_box = "struct WordBox {" + header.split("struct WordBox {", 1)[1].split("  };", 1)[0] + "};"
-action_helpers = "\n".join(line for line in header.splitlines()
-                           if "int firstAction() const" in line or "int actionCount() const" in line)
+action_count = "  int actionCount() const {" + header.split("  int actionCount() const {", 1)[1].split("\n  }", 1)[0] + "\n  }\n"
 clean_word = "const char* cleanWordStart" + source.split("const char* cleanWordStart", 1)[1].split(
     "}  // namespace", 1
 )[0]
@@ -30,7 +29,10 @@ def method(name, next_name, text=source):
 extract_words = method("bool ClipSelectionActivity::extractWords", "int ClipSelectionActivity::closestInRow")
 gap_draw = method("void ClipSelectionActivity::ditherGapBetween", "bool ClipSelectionActivity::renderIncremental")
 incremental_draw = method("bool ClipSelectionActivity::renderIncremental", "void ClipSelectionActivity::drawSelection")
-selection_draw = method("void ClipSelectionActivity::drawSelection", "void ClipSelectionActivity::render(")
+selection_draw = method("void ClipSelectionActivity::drawSelection", "void ClipSelectionActivity::paintPageWithSelection")
+actions = method("int ClipSelectionActivity::actions(", "// Four labelled keys")
+close_width = next(line for line in source.splitlines() if "constexpr int kCloseW" in line)
+sentences = method("bool ClipSelectionActivity::endsSentence", "void ClipSelectionActivity::moveToPage")
 word_font = method("int clippingWordFont", "Rect clippingWordRect", reader_source)
 word_rect = method("Rect clippingWordRect", "int clampPercent", reader_source)
 saved_hit = method("int EpubReaderActivity::clippingAtPoint", "bool EpubReaderActivity::drawClippingHighlights", reader_source)
@@ -48,6 +50,7 @@ harness = r"""
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <BidiUtils.h>
 #include <Memory.h>
@@ -248,22 +251,27 @@ namespace EpubReaderUtils {
 void renderPage(Renderer& renderer, const Page& page, int font, int x, int y) { page.render(renderer, font, x, y); }
 }
 struct HalDisplay { static constexpr int FAST_REFRESH = 0; };
-enum { STR_BACK, STR_SELECT, STR_LOOKUP, STR_DONE, STR_DIR_LEFT, STR_DIR_RIGHT };
+#define STRING_ID(name) constexpr const char* name = #name
+STRING_ID(STR_BACK); STRING_ID(STR_SELECT); STRING_ID(STR_LOOKUP); STRING_ID(STR_DONE);
+STRING_ID(STR_DIR_LEFT); STRING_ID(STR_DIR_RIGHT); STRING_ID(STR_CLIP); STRING_ID(STR_BOOKMARK_OPTION);
+struct ClippingResult { enum class Action { Clip, Lookup, Bookmark, AskAi }; };
+struct BaseTheme { static void drawSelectionClose(const struct Renderer&, Rect) {} };
+namespace haptic_feedback { inline void touchAction() {} }
 #define tr(x) x
 struct Theme {
   static Theme& getInstance() { static Theme theme; return theme; }
   Rect getScreenSafeArea(const Renderer&, bool, bool) const { return {0,0,1000,1000}; }
   int hints = 0;
-  int confirmLabel = -1;
-  void drawButtonHints(Renderer&, int, int confirm, int, int) { ++hints; confirmLabel = confirm; }
+  const char* confirmLabel = nullptr;
+  void drawButtonHints(Renderer&, const char*, const char* confirm, const char*, const char*) { ++hints; confirmLabel = confirm; }
   void drawSelectionHandle(const Renderer&, Rect, bool) const {}
-  void drawSelectionActions(const Renderer&, Rect, int = 3, int = 0) const {}
+  void drawSelectionActions(const Renderer&, Rect, const char* const*, int, int) const {}
 } GUI;
 using UITheme = Theme;
 struct Input {
   bool hasTouch() const { return false; }
-  struct Labels { int btn1,btn2,btn3,btn4; };
-  Labels mapLabels(int a,int b,int c,int d) const { return {a,b,c,d}; }
+  struct Labels { const char *btn1, *btn2, *btn3, *btn4; };
+  Labels mapLabels(const char* a, const char* b, const char* c, const char* d) const { return {a, b, c, d}; }
 };
 using GfxRenderer = Renderer;
 using TextBlock = Block;
@@ -297,13 +305,22 @@ bool selectionLowMemory(const int first, const int last) {
   return lowMemory;
 }
 """ + clean_word + r"""
+""" + close_width + r"""
 struct ClipSelectionActivity {
-""" + word_box + action_helpers + r"""
+""" + word_box + action_count + r"""
   std::unique_ptr<WordBox[]> words = makeUniqueNoThrow<WordBox[]>(240);
   static constexpr size_t MAX_SELECTABLE_WORDS = 240;
   enum class Mode { Clip, Lookup, DefinitionLookup };
   Mode mode = Mode::Clip;
   bool lookupAvailable = true;
+  bool librarianAvailable = false;
+  int actions(std::array<ClippingResult::Action, 4>& out) const;
+  int barGap() const { return 0; }
+  Rect closeRect() const { return {}; }
+  bool endsSentence(int index) const;
+  bool startsSentence(int index) const { return index == 0 || endsSentence(index - 1); }
+  void stepSentence(int direction);
+  void selectIndex(int index) { selected = index; }
   Renderer renderer;
   Input mappedInput;
   std::vector<std::unique_ptr<Page>> pages;
@@ -321,7 +338,7 @@ struct ClipSelectionActivity {
   int lastRenderedTextOffset = 0, lastRenderedTextXOffset = 0;
   bool buildSelectedText(int first, int last, std::string& text) const;
   bool extractWords();
-  void drawSelection() const;
+  void drawSelection(bool highlightOnly = false) const;
   bool renderIncremental();
   void ditherGapBetween(const WordBox&, const WordBox&, int, int) const;
   int testOffsetX = 0, testOffsetY = 0;
@@ -330,7 +347,7 @@ struct ClipSelectionActivity {
   Rect handleRect(int, bool) const { return {}; }
   Rect actionRect() const { return {}; }
 };
-""" + build_text + extract_words + gap_draw + incremental_draw + selection_draw + r"""
+""" + build_text + extract_words + gap_draw + incremental_draw + selection_draw + actions + sentences + r"""
 struct EpubReaderActivity {
   Renderer& renderer;
   explicit EpubReaderActivity(Renderer& renderer) : renderer(renderer) {}
@@ -667,6 +684,24 @@ int main() {
     expected += "word";
   }
   expect(activity, 0, 239, expected.c_str());
+
+  // Side buttons grow a long-pressed word to the end of its sentence, then by whole sentences.
+  const char* story[] = {"Then", "Mr.", "Lee", "left.", "He", "ran.", "Why?", "Nobody", "knew."};
+  activity.wordCount = std::size(story);
+  for (size_t i = 0; i < activity.wordCount; ++i) {
+    activity.words[i] = {};
+    activity.words[i].text = story[i];
+  }
+  activity.rangeStart = activity.selected = 2;  // "Lee"
+  for (const int end : {3, 5, 6, 8, 8}) {
+    activity.stepSentence(1);
+    assert(activity.selected == end);
+  }
+  // Shrinking steps back a sentence at a time and stops at the first word before growing the other way.
+  for (const int end : {6, 5, 3, 2, 0, 0}) {
+    activity.stepSentence(-1);
+    assert(activity.selected == end && activity.rangeStart == 2);
+  }
 }
 """
 with tempfile.TemporaryDirectory() as directory:

@@ -27,6 +27,8 @@
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
 #include "OpdsTokenStore.h"
+#include "RecentBooksStore.h"
+#include "activities/reader/LibrarianAskActivity.h"
 #include "activities/util/DetailsActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
@@ -35,6 +37,7 @@
 #include "network/HttpDownloader.h"
 #include "network/LcpDevice.h"
 #include "util/BookCacheUtils.h"
+#include "util/LibrarianArt.h"
 #include "util/OpdsFeedError.h"
 #include "util/OpdsFilename.h"
 #include "util/UrlUtils.h"
@@ -461,6 +464,10 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   if (entries.empty()) errorMessage = tr(STR_NO_ENTRIES);
   lock.unlock();
   requestUpdate();
+  if (!artChecked && state == State::BROWSING) {
+    requestUpdateAndWait();  // show the catalog before the extra requests
+    fetchMissingArt();
+  }
 }
 
 // Derives rowItems from entries. Called whenever entries changes
@@ -528,7 +535,7 @@ void OpdsBookBrowserActivity::onBackButton() { navigateBack(); }
 std::string OpdsBookBrowserActivity::downloadDestination(const OpdsEntry& book) const {
   // opdsDownloadFolder is already a null-terminated char[64]; use it directly —
   // no std::string copy. exists()/mkdir() take const char*.
-  const char* folder = SETTINGS.opdsDownloadFolder;  // "" => SD root
+  const char* folder = server.folder.empty() ? SETTINGS.opdsDownloadFolder : server.folder.c_str();  // "" => SD root
   bool haveFolder = folder[0] != '\0';
   if (haveFolder && !Storage.exists(folder) && !Storage.mkdir(folder)) {
     // exists()-guard first: mkdir's return-on-existing is unconfirmed, and every
@@ -594,6 +601,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     }
     downloadUrl = resolved;
   }
+  const std::string glyphUrl = book.glyphHref.empty() ? std::string() : UrlUtils::buildUrl(feedUrl, book.glyphHref);
   std::string filename = downloadDestination(book);
   // The server's file name is known only once the response arrives, so stage
   // the book in a hidden folder and move it into place afterwards.
@@ -653,7 +661,35 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     }
   }
   if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
+  if (result == HttpDownloader::OK && !glyphUrl.empty()) downloadGlyph(glyphUrl, filename);
   finishDownload(result);
+}
+
+// Opened books with no lock-screen image yet, such as ones the server drew after they were downloaded.
+void OpdsBookBrowserActivity::fetchMissingArt() {
+  artChecked = true;
+  std::string url, token;
+  if (!LibrarianAskActivity::loadConfig(url, token)) return;
+  for (const auto& book : RECENT_BOOKS.getBooks()) {
+    if (Storage.exists(librarianArt::sidecarPath(book.path).c_str()) || !Storage.exists(book.path.c_str())) continue;
+    if (librarianArt::fetch(url, token, book.path, book.title, book.author) == librarianArt::Result::Failed) return;
+  }
+}
+
+// Saves the server's lock-screen image next to the book, where the sleep screen
+// looks for it. Best effort: the book is already saved, so a failure only logs.
+void OpdsBookBrowserActivity::downloadGlyph(const std::string& url, const std::string& bookPath) {
+  const std::string dest = librarianArt::sidecarPath(bookPath);
+  const freeink::opds::HttpAuth auth = opdsClient.downloadAuth(url);
+  std::vector<HttpDownloader::Header> headers = auth.headers;
+  if (!auth.bearer.empty()) headers.push_back({"Authorization", "Bearer " + auth.bearer});
+  // Staged, so a failed refresh keeps the glyph already there.
+  const std::string staged = dest + ".part";
+  const auto result = downloadFile(url, staged, auth.username, auth.password, headers);
+  if (result != HttpDownloader::OK || !Storage.replaceFile(staged.c_str(), dest.c_str())) {
+    LOG_ERR("OPDS", "Glyph download failed: %d", static_cast<int>(result));
+    Storage.remove(staged.c_str());
+  }
 }
 
 // LCP acquisition: the href is a small license document (.lcpl), not the
@@ -952,6 +988,12 @@ void OpdsBookBrowserActivity::openPublicationDetail(const OpdsEntry& entry) {
   // released, so the TLS transfer has maximum heap. Resolved against the
   // document the cover href came from.
   loadDetailCover(haveSelf ? docUrl : feedUrl, publication.coverHref);
+
+  // A book already on the card picks up a new or changed glyph without another download.
+  if (!detailBook.glyphHref.empty()) {
+    const std::string saved = downloadDestination(detailBook);
+    if (Storage.exists(saved.c_str())) downloadGlyph(UrlUtils::buildUrl(feedUrl, detailBook.glyphHref), saved);
+  }
 
   DetailsSpec spec;
   spec.header = browserTitle();

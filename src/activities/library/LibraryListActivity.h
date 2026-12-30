@@ -122,6 +122,10 @@ class LibraryListActivity final : public UiTabListActivity {
   void applyFilter();
   int bookRowCount() const;
   int rowFor(int entry) const;
+  // The store book shown at this list position, or -1 for an index row.
+  int pinAt(int entry) const;
+  // Places each opened book among the indexed ones, by the later of when it was opened and added.
+  void placePins();
   // fileName, when asked for, is the on-card name the row's icon derives from
   // (the display title may come from metadata and carry no extension).
   bool rowTextFor(int entry, std::string& title, std::string& author, std::string* fileName = nullptr);
@@ -202,6 +206,7 @@ class LibraryListActivity final : public UiTabListActivity {
   // ascending, so unpinned entries map to sort rows with a <=10-step walk.
   uint16_t pinnedAscRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
   uint8_t pinnedStoreIndices[RecentBooksStore::MAX_RECENT_BOOKS] = {};
+  int pinPositions[RecentBooksStore::MAX_RECENT_BOOKS] = {};  // list positions, newest-first Recent tab only
   uint16_t overlapRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
   uint8_t pinnedTotal = 0;
   uint8_t overlapCount = 0;

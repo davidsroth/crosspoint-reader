@@ -181,6 +181,12 @@ bool MappedInputManager::areSidePageButtonsSwapped() const {
   return false;
 }
 
+// The Picco's two buttons are on the right edge in portrait. Turned so they are along the bottom, the upper one
+// (BTN_UP) is the right-hand one, and on every screen the right-hand button goes forward and down.
+bool MappedInputManager::sideButtonsBelow() const {
+  return BoardConfig::isPicco() && renderer.getOrientation() == GfxRenderer::LandscapeClockwise;
+}
+
 MappedInputManager::Button MappedInputManager::mapScreenDirection(const Button button) const {
   // Rows follow GfxRenderer::Orientation's declared order.
   static constexpr Button directions[][4] = {
@@ -234,15 +240,18 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
       // Logical Right maps to user-configured front button.
       return (gpio.*fn)(SETTINGS.frontButtonRight);
     case Button::Up:
-      // Side buttons remain fixed for Up/Down.
-      return (gpio.*fn)(HalGPIO::BTN_UP);
+      // Up means the button that goes back, whichever one that is in this grip.
+      return (gpio.*fn)(sideButtonsBelow() ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP);
     case Button::Down:
-      // Side buttons remain fixed for Up/Down.
-      return (gpio.*fn)(HalGPIO::BTN_DOWN);
+      return (gpio.*fn)(sideButtonsBelow() ? HalGPIO::BTN_UP : HalGPIO::BTN_DOWN);
     case Button::Power:
       // Power button bypasses remapping.
       return (gpio.*fn)(HalGPIO::BTN_POWER);
     case Button::PageBack:
+      if (sideButtonsBelow() &&
+          (sideLayout == CrossPointSettings::PREV_NEXT || sideLayout == CrossPointSettings::NEXT_PREV)) {
+        return (gpio.*fn)(HalGPIO::BTN_DOWN);
+      }
       // Reader page navigation uses side buttons and can be swapped via settings.
       switch (sideLayout) {
         case CrossPointSettings::PREV_NEXT:
@@ -257,6 +266,10 @@ bool MappedInputManager::mapButton(const Button button, bool (HalGPIO::*fn)(uint
           return false;
       }
     case Button::PageForward:
+      if (sideButtonsBelow() &&
+          (sideLayout == CrossPointSettings::PREV_NEXT || sideLayout == CrossPointSettings::NEXT_PREV)) {
+        return (gpio.*fn)(HalGPIO::BTN_UP);
+      }
       // Reader page navigation uses side buttons and can be swapped via settings.
       switch (sideLayout) {
         case CrossPointSettings::PREV_NEXT:

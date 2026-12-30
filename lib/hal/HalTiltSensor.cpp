@@ -79,13 +79,14 @@ bool HalTiltSensor::deepSleep() {
   return true;
 }
 
-void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const bool inReader) {
+void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const bool inReader,
+                           const bool followRotation) {
   if (!_available) {
     return;
   }
 
   const bool wantTilt = (mode != CrossPointTiltPageTurn::TILT_OFF) && inReader;
-  const bool wantAutoRotate = _autoRotateEnabled && inReader;
+  const bool wantAutoRotate = _autoRotateEnabled && (inReader || followRotation);
   const bool wantAwake = wantTilt || wantAutoRotate;
 
   // State machine: wake up (accel-only when tilt page turn is off) or sleep outside reader

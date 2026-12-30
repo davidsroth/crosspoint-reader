@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "activities/Activity.h"
+#include "components/themes/BaseTheme.h"
 #include "util/ButtonNavigator.h"
 
 enum class InputType { Text, Password, Url };
@@ -20,12 +21,17 @@ class KeyboardEntryActivity : public Activity {
  public:
   explicit KeyboardEntryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                  std::string title = "Enter Text", std::string initialText = "",
-                                 const size_t maxLength = 0, InputType inputType = InputType::Text)
+                                 const size_t maxLength = 0, InputType inputType = InputType::Text,
+                                 const bool dictation = false, const bool speculativeWifi = false,
+                                 const bool askByVoice = false)
       : Activity("KeyboardEntry", renderer, mappedInput),
         title(std::move(title)),
         text(std::move(initialText)),
         maxLength(maxLength),
-        inputType(inputType) {}
+        inputType(inputType),
+        dictationAllowed(dictation),
+        speculativeWifi(speculativeWifi),
+        askByVoice(askByVoice) {}
 
   void onEnter() override;
   void onExit() override;
@@ -38,7 +44,27 @@ class KeyboardEntryActivity : public Activity {
   std::string text;
   size_t maxLength;
   InputType inputType;
+  // Opt-in, so a field that holds a secret never offers the microphone by omission.
+  bool dictationAllowed;
+  bool speculativeWifi;  // Wi-Fi is only pre-warming and may be dropped for the phone link
+  // Opened by a microphone key: listen at once and submit what is heard.
+  bool askByVoice;
+  bool startVoicePending = false;
   bool passwordVisible = false;
+
+  // Dictation on the iPhone. Waiting: it has posted a notification and the mic is not on yet.
+  enum class Dictation : uint8_t { Off, Starting, Waiting, Listening, Finishing };
+  Dictation dictation = Dictation::Off;
+  bool dictationAcknowledged = false;
+  std::string dictationId;
+  uint32_t dictationEventMs = 0;
+  std::string heard;  // words recognized so far, shown while listening
+  uint32_t heardPaintedMs = 0;
+  bool heardDirty = false;
+  std::string notice;  // why dictation did not happen
+  uint32_t noticeUntilMs = 0;
+  bool keySelected = false;   // side-button cursor on the voice key; while dictating, on "done"
+  bool buttonCursor = false;  // touch boards show the cursor only after a button moved it
 
   ButtonNavigator buttonNavigator;
 
@@ -115,6 +141,19 @@ class KeyboardEntryActivity : public Activity {
 
   void onComplete(std::string text);
   void onCancel();
+  bool offersDictation() const;
+  // Full width; while listening it splits into "cancel" (left) and "done" (right).
+  Rect voiceKeyRect() const;
+  void startDictation();
+  void finishDictation();
+  void cancelDictation();
+  void endDictation(const char* why);  // why: notice to show, or nullptr
+  void showNotice(const char* text);
+  void loopDictation();
+  void insertDictation(std::string spoken);
+  void renderVoiceKeys(const Rect& keys);
+  void renderDictationStatus(int top);
+  void moveByButtons(int delta);
   // Fills the field with text pushed by the phone companion, submitting it when asked.
   bool takePhoneText();
   bool cursorPositionFromPoint(int x, int y, size_t& position) const;

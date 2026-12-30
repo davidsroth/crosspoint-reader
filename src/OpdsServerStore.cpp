@@ -13,6 +13,7 @@ void OpdsServerStore::toJson(JsonDocument& doc) const {
     obj["name"] = server.name;
     obj["url"] = server.url;
     obj["username"] = server.username;
+    if (!server.folder.empty()) obj["folder"] = server.folder;
     obj["password_obf"] = obfuscation::obfuscateToBase64(server.password);
     JsonArray headers = obj["headers"].to<JsonArray>();
     for (const auto& header : server.customHeaders) {
@@ -37,6 +38,7 @@ bool OpdsServerStore::fromJson(JsonVariantConst doc) {
     server.name = obj["name"] | "";
     server.url = obj["url"] | "";
     server.username = obj["username"] | "";
+    server.folder = obj["folder"] | "";
     server.password = extractPassword(obj, needsResave);
 
     size_t headerIndex = 0;

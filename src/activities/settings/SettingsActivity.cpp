@@ -31,6 +31,7 @@
 #include "MappedInputManager.h"
 #include "OpdsServerListActivity.h"
 #include "OtaUpdateActivity.h"
+#include "PairPhoneActivity.h"
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
@@ -226,6 +227,9 @@ void SettingsActivity::rebuildSettings() {
   addAction(SettingsSection::Network, StrId::STR_WIFI_NETWORKS, SettingAction::Network);
   if (bleturner::status().compiledIn) {
     addAction(SettingsSection::Network, StrId::STR_BT_PAGE_TURNER, SettingAction::Bluetooth);
+  }
+  if (BleCompanion::isSupported()) {
+    addAction(SettingsSection::Network, StrId::STR_PAIR_IPHONE, SettingAction::PairPhone);
   }
   addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
   addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
@@ -485,6 +489,17 @@ void SettingsActivity::toggleSelectedSetting() {
           return;
         }
         startActivityForResult(std::move(activity), resultHandler);
+        break;
+      }
+      case SettingAction::PairPhone: {
+#if BLE_COMPANION_ENABLED
+        auto activity = makeUniqueNoThrow<PairPhoneActivity>(renderer, mappedInput);
+        if (!activity) {
+          LOG_ERR("SETTINGS", "OOM: PairPhoneActivity");
+          return;
+        }
+        startActivityForResult(std::move(activity), resultHandler);
+#endif
         break;
       }
       case SettingAction::ClearCache:

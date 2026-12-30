@@ -204,6 +204,10 @@ struct Dictionary {
   }
   std::string lastQuery;
 };
+struct LibrarianAskActivity {
+  static inline bool configured = false;
+  static bool isConfigured() { return configured; }
+};
 struct ClipSelectionActivity {
 ''' + selection + r'''
   template<typename... Args> explicit ClipSelectionActivity(Args&&...) {}
@@ -231,6 +235,7 @@ struct DictionaryDefinitionActivity {
   bool messageVisible = false;
   bool finished = false;
   bool selectionOpened = false;
+  std::string pendingAskSelection;
   ClipSelectionActivity::Selection pendingLookupSelection;
   ClipSelectionActivity::Selection lookupReturnSelection;
   ActivityResult result;
@@ -343,6 +348,16 @@ int main() {
   view.callback(ActivityResult{std::move(selected)});
   assert(view.lookup->depth == 16 && view.lookup->pendingWord.empty() && dictionary.reads == reads);
   assert(view.message == StrId::STR_DICT_HISTORY_FULL);
+  // Ask AI keeps the selection for the question sheet instead of looking it up.
+  LibrarianAskActivity::configured = true;
+  view.startSelection();
+  selected.action = ClippingResult::Action::AskAi;
+  selected.text = "alias";
+  view.child.reset();
+  view.callback(ActivityResult{ClippingResult{selected}});
+  assert(view.pendingAskSelection == "alias" && view.lookup->depth == 16 && view.lookup->pendingWord.empty());
+  view.pendingAskSelection.clear();
+  LibrarianAskActivity::configured = false;
   for (int i = 0; i < 16; ++i) view.navigateDefinition(true);
   assert(view.lookup->depth == 0 && view.content.text == dictionary.entries.at(10) && view.content.currentPage == 1);
   // Going back replays the synonym query.

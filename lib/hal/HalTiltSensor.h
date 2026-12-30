@@ -85,8 +85,8 @@ class HalTiltSensor {
   // Returns true once when a new stable orientation is detected.
   bool consumeAutoRotateOrientation(uint8_t& outOrientation);
 
-  // Poll the accelerometer and update tilt gesture state.
-  void update(const uint8_t mode, const uint8_t orientation, const bool inReader);
+  // Poll the accelerometer and update tilt gesture state. followRotation watches for turns outside the reader.
+  void update(const uint8_t mode, const uint8_t orientation, const bool inReader, const bool followRotation = false);
 
   // Returns true once per tilt-forward gesture (next page direction).
   // Consumed on read — subsequent calls return false until next gesture.

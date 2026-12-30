@@ -1,9 +1,23 @@
 #include "RecentBooksStore.h"
 
+#include <HalClock.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
 #include <algorithm>
+#include <ctime>
+
+namespace {
+uint32_t fatTimeNow() {
+  struct tm t{};
+  if (!halClock.localTime(t)) {
+    const std::time_t now = std::time(nullptr);
+    if (now < 1600000000 || !localtime_r(&now, &t)) return 0;
+  }
+  const uint32_t date = static_cast<uint32_t>((t.tm_year - 80) << 9 | (t.tm_mon + 1) << 5 | t.tm_mday);
+  return date << 16 | static_cast<uint32_t>(t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec / 2);
+}
+}  // namespace
 
 void RecentBooksStore::toJson(JsonDocument& doc) const {
   JsonArray arr = doc["books"].to<JsonArray>();
@@ -13,6 +27,7 @@ void RecentBooksStore::toJson(JsonDocument& doc) const {
     obj["title"] = book.title;
     obj["author"] = book.author;
     obj["coverBmpPath"] = book.coverBmpPath;
+    obj["openedAt"] = book.openedAt;
   }
 }
 
@@ -29,6 +44,7 @@ bool RecentBooksStore::fromJson(JsonVariantConst doc) {
     book.title = obj["title"] | "";
     book.author = obj["author"] | "";
     book.coverBmpPath = obj["coverBmpPath"] | "";
+    book.openedAt = obj["openedAt"] | 0U;
     recentBooks.push_back(book);
   }
 
@@ -58,6 +74,7 @@ void RecentBooksStore::addBook(const std::string& path, const std::string& title
       recentBooks.resize(MAX_RECENT_BOOKS);
     }
   }
+  recentBooks.front().openedAt = fatTimeNow();
 
   saveToFile();
 }

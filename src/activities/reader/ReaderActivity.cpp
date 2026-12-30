@@ -1,5 +1,6 @@
 #include "ReaderActivity.h"
 
+#include <BoardConfig.h>
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
@@ -20,6 +21,7 @@
 #include "XtcReaderActivity.h"
 #include "activities/RenderLock.h"
 #include "sync/ReadingSessionLog.h"
+#include "util/ArticleThumb.h"
 #include "util/PluginEvents.h"
 
 ReaderActivity::ReaderActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -176,9 +178,18 @@ void ReaderActivity::flushReaderSession() {
   readerSession.reset();
 }
 
+// Back from an article returns to the Articles list; from a book, to Home.
+void ReaderActivity::leaveBook() {
+  if (BoardConfig::isPicco() && articleThumb::isArticle(bookPath)) {
+    activityManager.goToArticles();
+  } else {
+    onGoHome();
+  }
+}
+
 bool ReaderActivity::handleBackNavigation() {
   return ReaderUtils::handleBackNavigation(mappedInput, activityManager, bookPath.c_str(),
-                                           {this, [](void* ctx) { static_cast<ReaderActivity*>(ctx)->onGoHome(); }});
+                                           {this, [](void* ctx) { static_cast<ReaderActivity*>(ctx)->leaveBook(); }});
 }
 
 bool ReaderActivity::handleEndOfBookReached() {
@@ -228,7 +239,7 @@ bool ReaderActivity::onTapZoneAction(const tap_zones::Action action) {
       if (SETTINGS.backShortToFileBrowser) {
         activityManager.goToFileBrowser(bookPath);
       } else {
-        onGoHome();
+        leaveBook();
       }
       return true;
     case tap_zones::Action::FullRefresh:

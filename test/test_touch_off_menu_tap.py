@@ -19,6 +19,11 @@ harness = r"""
 
 #define FREEINK_CAP_TOUCH 1
 
+namespace BoardConfig {
+bool picco = false;
+bool isPicco() { return picco; }
+}
+
 struct GfxRenderer {
   int getScreenWidth() const { return 300; }
   int getScreenHeight() const { return 600; }
@@ -85,6 +90,19 @@ int main() {
   SETTINGS.menuSwipeUp = 1;
   input.swipeUp = true;
   assert(ReaderUtils::isTouchMenuGesture(renderer, input));
+
+  // Picco only: a bottom-third tap opens Chapters, and touch off disables it too.
+  input.tapped = true;
+  input.tapY = 500;
+  SETTINGS.touchReaderControls = CrossPointSettings::TOUCH_READER_ON;
+  assert(!ReaderUtils::isTouchChaptersTap(renderer, input));
+  BoardConfig::picco = true;
+  assert(ReaderUtils::isTouchChaptersTap(renderer, input));
+  input.tapY = 300;
+  assert(!ReaderUtils::isTouchChaptersTap(renderer, input));
+  input.tapY = 500;
+  SETTINGS.touchReaderControls = CrossPointSettings::TOUCH_READER_OFF;
+  assert(!ReaderUtils::isTouchChaptersTap(renderer, input));
   return 0;
 }
 """

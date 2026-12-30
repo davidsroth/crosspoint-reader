@@ -7,6 +7,7 @@
 
 #include "CrossPointSettings.h"
 #include "KOReaderCredentialStore.h"
+#include "LibrarianAskActivity.h"
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
 #include "SettingLabels.h"
@@ -89,6 +90,9 @@ void EpubReaderMenuActivity::buildMenuItems(std::vector<MenuItem>& items, const 
   }
   if (SETTINGS.dictionaryName[0] != '\0') {
     items.push_back({MenuAction::DICTIONARY, StrId::STR_LOOKUP});
+  }
+  if (LibrarianAskActivity::hasServer()) {
+    items.push_back({MenuAction::LOCK_ART, StrId::STR_LOCK_ART});
   }
   items.push_back({MenuAction::ROTATE_SCREEN, StrId::STR_ORIENTATION});
   items.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_PAGES_PER_MIN});

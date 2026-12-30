@@ -156,7 +156,8 @@ void EpubReaderBookmarksActivity::startRename() {
   const int renameIndex = nav.selected;
   auto keyboard =
       makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_RENAME), bookmarks[renameIndex].name,
-                                               BookmarkEntry::MAX_NAME_LENGTH, InputType::Text);
+                                               BookmarkEntry::MAX_NAME_LENGTH, InputType::Text,
+                                               /*dictation=*/true);
   if (!keyboard) {
     LOG_ERR("EPB", "OOM: bookmark rename keyboard");
     return;

@@ -119,7 +119,9 @@ void FileBrowserActivity::loadFiles() {
     file.getName(fileNameBuffer.get(), NAME_BUFFER_SIZE);
     const bool isDirectory = file.isDirectory();
     if ((!SETTINGS.showHiddenFiles && fileNameBuffer[0] == '.') ||
-        strcmp(fileNameBuffer.get(), "System Volume Information") == 0) {
+        strcmp(fileNameBuffer.get(), "System Volume Information") == 0 ||
+        // Lock-screen art kept beside a book; not something to open from the list.
+        (!SETTINGS.showHiddenFiles && std::string_view{fileNameBuffer.get()}.ends_with(".glyph.bmp"))) {
       continue;
     }
 
@@ -466,7 +468,8 @@ void FileBrowserActivity::startRename() {
   const std::string initialStem = utf8ComposeNfc(oldEntry.substr(0, oldEntry.size() - extension.size()));
   const size_t maxStemLength = NAME_BUFFER_SIZE - extension.size() - 1;
   auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_RENAME), initialStem,
-                                                           maxStemLength, InputType::Text);
+                                                           maxStemLength, InputType::Text,
+                                                           /*dictation=*/true);
   if (!keyboard) {
     LOG_ERR("FileBrowser", "OOM: rename keyboard");
     return;

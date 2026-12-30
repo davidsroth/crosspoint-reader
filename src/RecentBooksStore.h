@@ -10,6 +10,8 @@ struct RecentBook {
   std::string title;
   std::string author;
   std::string coverBmpPath;
+  // Local time of the last open, packed like a file's modification time so the two compare. 0 if unknown.
+  uint32_t openedAt = 0;
 };
 
 class RecentBooksStore : public PersistableStore<RecentBooksStore> {

@@ -11,10 +11,14 @@
 #include <HalPowerManager.h>
 #include <Logging.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <TrustedTime.h>
 #include <WiFi.h>
 #include <esp_bt.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/md.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +31,9 @@
 #include "util/HomeWeather.h"
 
 extern HalGPIO gpio;
+// Added to NimBLE by scripts/patch_nimble_pairing.py: 0 = take all Pair Requests, 1 = none,
+// 2 = passkey entry only.
+extern "C" volatile uint8_t ble_sm_pair_req_gate;
 
 namespace {
 
@@ -60,6 +67,16 @@ constexpr int64_t kMinEpoch = 1700000000LL;
 constexpr int64_t kMaxEpoch = 4102444800LL;  // 2100-01-01
 constexpr int64_t kMaxClockLeadSecs = 31536000LL;
 
+constexpr uint32_t kPairingWindowMs = 2 * 60 * 1000;
+constexpr uint32_t kSecureTimeoutMs = 10000;     // connect to encrypted, outside pairing
+constexpr uint32_t kAuthTimeoutMs = 10000;       // subscribe to authenticated
+constexpr uint32_t kSubscribeTimeoutMs = 30000;  // secured but never subscribed
+constexpr size_t kMaxKeyboardBytes = 1024;
+constexpr size_t kKeyBytes = 32;
+constexpr size_t kNonceBytes = 16;
+constexpr char kNvsSpace[] = "picco_ble";
+constexpr char kNvsPeer[] = "peer";
+
 // Held over start, stop and send, so yieldRadio() cannot pull the stack from under them.
 // NimBLE callbacks must never take it: deinit() waits for the host task.
 std::recursive_mutex lifecycleMutex;
@@ -81,8 +98,48 @@ std::string partial;
 uint16_t partialMsgId = 0;
 uint16_t partialTotal = 0;
 uint16_t partialNext = 0;
-std::deque<std::string> rxQueue;
+struct Inbound {
+  std::string json;
+  uint32_t gen = 0;       // connection it arrived on
+  uint32_t keyboard = 0;  // keyboard open when it arrived, 0 = none
+};
+std::deque<Inbound> rxQueue;
 size_t rxQueuedBytes = 0;
+
+// Changes on every connect and disconnect, so no session state outlives its link.
+std::atomic<uint32_t> connGen{1};
+std::atomic<uint32_t> authedGen{0};
+std::atomic<uint32_t> connectedMs{0};
+std::atomic<uint32_t> subscribedMs{0};
+std::atomic<uint32_t> openKeyboard{0};
+std::atomic<bool> pairing{false};
+std::atomic<uint32_t> shownPasskey{0};
+std::atomic<bool> passkeyShown{false};
+std::atomic<uint32_t> passkeyGen{0};  // connection a passkey was shown on
+std::atomic<uint32_t> pairedGen{0};   // connection that finished pairing with it
+
+struct Peer {
+  ble_addr_t id;  // identity address of the bonded phone
+  uint8_t key[kKeyBytes];
+};
+
+// Main loop only.
+Peer peer{};
+bool peerValid = false;
+bool peerLoaded = false;
+uint32_t pairingStartMs = 0;
+bool keyIssued = false;  // in this pairing window
+uint32_t confirmCode = 0;
+BlePairStatus::State pairResult = BlePairStatus::State::Off;
+struct Session {
+  uint32_t gen = 0;
+  bool secured = false;  // encrypted and authenticated, since secureMs
+  uint32_t secureMs = 0;
+  std::string nc;  // set by auth_hello
+  std::string np;
+};
+Session session;
+uint32_t keyboardCounter = 0;
 
 // Main loop only.
 std::deque<BleAskEvent> askEvents;
@@ -140,31 +197,71 @@ void ingestChunk(const uint8_t* data, const size_t len) {
 
   while (!rxQueue.empty() &&
          (rxQueue.size() >= kMaxQueuedMessages || rxQueuedBytes + partial.size() > kMaxQueuedBytes)) {
-    rxQueuedBytes -= rxQueue.front().size();
+    rxQueuedBytes -= rxQueue.front().json.size();
     rxQueue.pop_front();
   }
   rxQueuedBytes += partial.size();
-  rxQueue.push_back(std::move(partial));
+  rxQueue.push_back({std::move(partial), connGen.load(), openKeyboard.load()});
   resetPartialLocked();
 }
 
+void clearStatusValue() {
+  if (statusChar) statusChar->setValue(reinterpret_cast<const uint8_t*>("{}"), 2);
+}
+
 class ServerCallbacks final : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, NimBLEConnInfo& connInfo) override {
+  void onConnect(NimBLEServer* gattServer, NimBLEConnInfo& connInfo) override {
+    if (connHandle.load() != BLE_HS_CONN_HANDLE_NONE) {
+      gattServer->disconnect(connInfo.getConnHandle());
+      return;
+    }
     subscribed.store(false);
+    passkeyShown.store(false);
+    connectedMs.store(millis());
+    connGen.fetch_add(1);
     connHandle.store(connInfo.getConnHandle());
+    clearStatusValue();
     LOG_INF("COMP", "Phone connected");
   }
 
   void onDisconnect(NimBLEServer*, NimBLEConnInfo& connInfo, int reason) override {
     if (connInfo.getConnHandle() != connHandle.load()) return;
     subscribed.store(false);
+    passkeyShown.store(false);
+    connGen.fetch_add(1);
     connHandle.store(BLE_HS_CONN_HANDLE_NONE);
+    clearStatusValue();
     std::lock_guard<std::mutex> lock(rxMutex);
     resetPartialLocked();
+    rxQueue.clear();
+    rxQueuedBytes = 0;
     LOG_INF("COMP", "Phone disconnected (reason %d)", reason);
   }
 
   void onMTUChange(uint16_t mtu, NimBLEConnInfo&) override { LOG_INF("COMP", "ATT MTU %u", mtu); }
+
+  // Only reached for a pairing attempt. Outside the pairing screen nobody sees the code.
+  uint32_t onPassKeyDisplay() override {
+    const uint32_t passkey = esp_random() % 1000000;
+    if (pairing.load()) {
+      shownPasskey.store(passkey);
+      passkeyGen.store(connGen.load());
+      passkeyShown.store(true);
+    } else if (server) {
+      server->disconnect(connHandle.load());
+    }
+    return passkey;
+  }
+
+  void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    passkeyShown.store(false);
+    if (server && (!connInfo.isEncrypted() || !connInfo.isAuthenticated())) {
+      LOG_ERR("COMP", "Link is not authenticated; disconnecting");
+      server->disconnect(connInfo.getConnHandle());
+    } else if (passkeyGen.load() == connGen.load()) {
+      pairedGen.store(connGen.load());
+    }
+  }
 };
 
 class RxCallbacks final : public NimBLECharacteristicCallbacks {
@@ -178,6 +275,7 @@ class RxCallbacks final : public NimBLECharacteristicCallbacks {
 class TxCallbacks final : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& connInfo, uint16_t subValue) override {
     if (connInfo.getConnHandle() != connHandle.load()) return;
+    subscribedMs.store(millis());
     subscribed.store((subValue & 1) != 0);
   }
 };
@@ -195,7 +293,12 @@ bool pageTurnerOwnsRadio() {
 void forgetStack() {
   running.store(false);
   subscribed.store(false);
+  passkeyShown.store(false);
+  connGen.fetch_add(1);
   connHandle.store(BLE_HS_CONN_HANDLE_NONE);
+  // NimBLE keeps this across deinit, and the page turner's remotes pair without Secure Connections.
+  ble_hs_cfg.sm_sc_only = 0;
+  ble_sm_pair_req_gate = 0;
   server = nullptr;
   txChar = nullptr;
   statusChar = nullptr;
@@ -229,6 +332,86 @@ void stopRadioLocked() {
   LOG_INF("COMP", "Radio stopped");
 }
 
+bool sameAddress(const ble_addr_t& a, const ble_addr_t& b) {
+  return a.type == b.type && memcmp(a.val, b.val, sizeof(a.val)) == 0;
+}
+
+void loadPeer() {
+  if (peerLoaded) return;
+  peerLoaded = true;
+  Preferences prefs;
+  if (!prefs.begin(kNvsSpace, true)) return;  // nothing stored yet
+  peerValid = prefs.getBytes(kNvsPeer, &peer, sizeof(peer)) == sizeof(peer);
+  prefs.end();
+}
+
+bool savePeer(const Peer& next) {
+  Preferences prefs;
+  if (!prefs.begin(kNvsSpace, false)) return false;
+  const bool ok = prefs.putBytes(kNvsPeer, &next, sizeof(next)) == sizeof(next);
+  prefs.end();
+  if (!ok) return false;
+  peer = next;
+  peerValid = true;
+  peerLoaded = true;
+  return true;
+}
+
+// Refuses pairing unless the pairing screen is open and still waiting for a phone.
+void setPairingGate() { ble_sm_pair_req_gate = pairing.load() ? 2 : 1; }
+
+// Deletes every phone-style bond but the owner's, so no other peer occupies the small bond store.
+// The page turner's remotes pair without Secure Connections and are left alone.
+void purgeForeignBonds() {
+  // NimBLE refuses to delete a bond with an identity key while advertising (BLE_HS_EBUSY), and a
+  // disconnect would restart it. No server yet means radio start, before advertising.
+  NimBLEAdvertising* advertising = server ? NimBLEDevice::getAdvertising() : nullptr;
+  if (advertising) {
+    server->advertiseOnDisconnect(false);
+    if (advertising->isAdvertising() && !advertising->stop()) LOG_ERR("COMP", "Could not stop advertising");
+  }
+
+  for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; --i) {
+    const NimBLEAddress address = NimBLEDevice::getBondedAddress(i);
+    ble_store_key_sec key{};
+    key.peer_addr = *address.getBase();
+    ble_store_value_sec value{};
+    if (ble_store_read_peer_sec(&key, &value) != 0 || !value.sc) continue;
+    if (peerValid && sameAddress(key.peer_addr, peer.id)) continue;
+    // The next radio start tries again.
+    if (!NimBLEDevice::deleteBond(address)) LOG_ERR("COMP", "Could not delete a stale bond");
+  }
+
+  if (advertising) {
+    server->advertiseOnDisconnect(true);
+    if (connHandle.load() == BLE_HS_CONN_HANDLE_NONE && !advertising->start()) {
+      LOG_ERR("COMP", "Could not restart advertising");
+    }
+  }
+}
+
+// Encrypted, authenticated, bonded, Secure Connections, full key size.
+bool linkSecure(const uint16_t handle, ble_addr_t* identity = nullptr) {
+  if (!server || handle == BLE_HS_CONN_HANDLE_NONE) return false;
+  const NimBLEConnInfo info = server->getPeerInfoByHandle(handle);
+  if (!info.isEncrypted() || !info.isAuthenticated() || !info.isBonded() || info.getSecKeySize() != 16) return false;
+  ble_store_key_sec key{};
+  key.peer_addr = *info.getIdAddress().getBase();
+  ble_store_value_sec value{};
+  if (ble_store_read_peer_sec(&key, &value) != 0 || !value.sc) return false;
+  if (identity) *identity = key.peer_addr;
+  return true;
+}
+
+void dropLink() {
+  std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+  const uint16_t handle = connHandle.load();
+  authedGen.store(0);
+  if (server && handle != BLE_HS_CONN_HANDLE_NONE) server->disconnect(handle);
+}
+
+bool authenticated() { return connHandle.load() != BLE_HS_CONN_HANDLE_NONE && authedGen.load() == connGen.load(); }
+
 bool buildServer() {
   server = NimBLEDevice::createServer();
   if (!server) return false;
@@ -238,12 +421,15 @@ bool buildServer() {
   NimBLEService* service = server->createService(kServiceUuid);
   if (!service) return false;
   NimBLECharacteristic* rxChar =
-      service->createCharacteristic(kRxUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      service->createCharacteristic(kRxUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR |
+                                                 NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
   txChar = service->createCharacteristic(kTxUuid, NIMBLE_PROPERTY::NOTIFY);
-  statusChar = service->createCharacteristic(kStatusUuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  statusChar = service->createCharacteristic(kStatusUuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY |
+                                                              NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::READ_AUTHEN);
   if (!rxChar || !txChar || !statusChar) return false;
   rxChar->setCallbacks(&rxCallbacks);
   txChar->setCallbacks(&txCallbacks);
+  clearStatusValue();
   if (!server->start()) return false;
 
   // The 128-bit UUID fills the advertisement; the name goes in the scan response.
@@ -255,9 +441,11 @@ bool buildServer() {
 }
 
 bool canStart() {
+  loadPeer();
   // Wi-Fi must be off when the controller comes up; later Wi-Fi use coexists.
-  return wanted.load() && !idleOff && !running.load() && !pageTurnerOwnsRadio() && !NimBLEDevice::isInitialized() &&
-         WiFi.getMode() == WIFI_MODE_NULL && static_cast<int32_t>(millis() - startNotBeforeMs) >= 0;
+  return (peerValid || pairing.load()) && wanted.load() && !idleOff && !running.load() && !pageTurnerOwnsRadio() &&
+         !NimBLEDevice::isInitialized() && WiFi.getMode() == WIFI_MODE_NULL &&
+         static_cast<int32_t>(millis() - startNotBeforeMs) >= 0;
 }
 
 void startRadioLocked() {
@@ -274,6 +462,15 @@ void startRadioLocked() {
     return;
   }
   NimBLEDevice::setMTU(kPreferredMtu);
+  NimBLEDevice::setSecurityAuth(true, true, true);  // bonding, MITM, Secure Connections
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+  NimBLEDevice::setSecurityPasskey(123456);  // NimBLE's "ask onPassKeyDisplay()" value
+  NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+  NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+  ble_hs_cfg.sm_sc_only = 1;
+  setPairingGate();
+  loadPeer();
+  purgeForeignBonds();
   running.store(true);
   windowStartMs = millis();
   statusDirty = true;
@@ -293,6 +490,11 @@ bool sendMessage(const std::string& json) {
   if (!linkUp() || !stackIsOurs() || json.empty() || json.size() > kMaxMessageBytes) return false;
 
   const uint16_t handle = connHandle.load();
+  const uint32_t gen = connGen.load();
+  if (!linkSecure(handle)) {
+    dropLink();
+    return false;
+  }
   const size_t mtu = std::max<size_t>(server->getPeerMTU(handle), 23);
   const size_t maxChunk = std::max(kMinChunkPayload, std::min<size_t>(mtu - 3, 512) - kHeaderBytes);
   const size_t total = (json.size() + maxChunk - 1) / maxChunk;
@@ -316,7 +518,7 @@ bool sendMessage(const std::string& json) {
 
     // notify() fails while NimBLE is out of buffers; give it up to a second to drain.
     bool sent = false;
-    for (int attempt = 0; attempt < 100 && linkUp() && !sent; ++attempt) {
+    for (int attempt = 0; attempt < 100 && linkUp() && connGen.load() == gen && !sent; ++attempt) {
       sent = txChar->notify(chunk, n + kHeaderBytes, handle);
       if (!sent) delay(10);
     }
@@ -336,6 +538,7 @@ bool sendDocument(const JsonDocument& doc) {
 }
 
 bool sendWithId(const char* type, const std::string& id) {
+  if (!authenticated()) return false;
   JsonDocument doc;
   doc["type"] = type;
   doc["id"] = id;
@@ -343,6 +546,7 @@ bool sendWithId(const char* type, const std::string& id) {
 }
 
 bool sendWithPayload(const char* type, const std::string& id, const std::string& payloadJson) {
+  if (!authenticated()) return false;
   JsonDocument doc;
   doc["type"] = type;
   doc["id"] = id;
@@ -354,15 +558,18 @@ void refreshStatus() {
   std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
   statusDirty = false;
   statusRefreshedMs = millis();
-  if (!running.load() || !stackIsOurs()) return;
+  if (!running.load() || !stackIsOurs() || !authenticated()) return;
   JsonDocument doc;
   doc["v"] = 1;
   doc["battery"] = powerManager.getBatteryPercentage();
   doc["book"] = utf8Truncate(bookTitle, 80);  // the value must fit 200 B even when escaped
   std::string out;
   serializeJson(doc, out);
+  const uint32_t gen = authedGen.load();
   statusChar->setValue(reinterpret_cast<const uint8_t*>(out.data()), out.size());
-  if (linkUp()) statusChar->notify();
+  // The link may have changed on the host task since the check above; the title must not outlive it.
+  if (connGen.load() != gen) return clearStatusValue();
+  if (linkUp() && linkSecure(connHandle.load())) statusChar->notify(connHandle.load());
 }
 
 // The phone sends UTC; the display zone stays the user's setting, as with NTP sync.
@@ -425,14 +632,135 @@ void pushAskEvent(const JsonDocument& doc, const BleAskEvent::Type type, const c
   askEvents.push_back(std::move(event));
 }
 
-void dispatch(const std::string& message) {
+std::string toBase64(const uint8_t* data, const size_t len) {
+  unsigned char out[64];  // 32 bytes encode to 44 characters
+  size_t written = 0;
+  if (mbedtls_base64_encode(out, sizeof(out), &written, data, len) != 0) return {};
+  return std::string(reinterpret_cast<const char*>(out), written);
+}
+
+// Base64 HMAC-SHA256 over "picco-v2|<role>|<nc>|<np>"; empty on failure.
+std::string authMac(const char* role) {
+  const std::string input = std::string("picco-v2|") + role + "|" + session.nc + "|" + session.np;
+  uint8_t mac[32];
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), peer.key, sizeof(peer.key),
+                      reinterpret_cast<const uint8_t*>(input.data()), input.size(), mac) != 0) {
+    return {};
+  }
+  return toBase64(mac, sizeof(mac));
+}
+
+bool equalConstantTime(const std::string& expected, const char* given) {
+  if (expected.empty() || strlen(given) != expected.size()) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < expected.size(); ++i) diff |= static_cast<uint8_t>(expected[i] ^ given[i]);
+  return diff == 0;
+}
+
+// Both screens show this so the user can tell no one sits between them.
+uint32_t confirmationCode(const uint8_t (&key)[kKeyBytes]) {
+  constexpr char kLabel[] = "picco-v2|sas";
+  uint8_t mac[32]{};
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, sizeof(key),
+                  reinterpret_cast<const uint8_t*>(kLabel), sizeof(kLabel) - 1, mac);
+  const uint32_t head = static_cast<uint32_t>(mac[0]) << 24 | static_cast<uint32_t>(mac[1]) << 16 |
+                        static_cast<uint32_t>(mac[2]) << 8 | mac[3];
+  return head % 1000000;
+}
+
+// Stops pairing; whoever bonded without becoming the phone is removed. The screen stays up.
+void closePairing(const BlePairStatus::State result) {
+  pairing.store(false);
+  passkeyShown.store(false);
+  pairResult = result;
+  if (running.load() && stackIsOurs()) {
+    setPairingGate();
+    purgeForeignBonds();
+  }
+}
+
+// The link is already secure here. Replaces any earlier phone.
+void handlePairRequest() {
+  ble_addr_t identity{};
+  Peer next{};
+  // An old bond alone is not enough: the user must have typed the passkey just now.
+  if (pairedGen.load() != session.gen || !linkSecure(connHandle.load(), &identity)) return dropLink();
+  next.id = identity;
+  esp_fill_random(next.key, sizeof(next.key));
+  if (!savePeer(next)) {
+    LOG_ERR("COMP", "Could not store the pairing key");
+    return dropLink();
+  }
+  keyIssued = true;
+  confirmCode = confirmationCode(peer.key);
+  JsonDocument reply;
+  reply["type"] = "pair_key";
+  reply["key"] = toBase64(peer.key, sizeof(peer.key));
+  sendDocument(reply);
+}
+
+// Handshake messages. Anything else before authentication drops the link.
+void handleUnauthenticated(const JsonDocument& doc, const char* type) {
+  if (pairing.load() && strcmp(type, "pair_request") == 0 && session.nc.empty()) return handlePairRequest();
+
+  ble_addr_t identity{};
+  // While pairing, the old phone may not take the slot with its old key.
+  if (!peerValid || (pairing.load() && !keyIssued) || !linkSecure(connHandle.load(), &identity) ||
+      !sameAddress(identity, peer.id)) {
+    return dropLink();
+  }
+
+  if (strcmp(type, "auth_hello") == 0 && session.nc.empty() && (doc["v"] | 0) == 2) {
+    const char* nc = doc["nc"] | "";
+    uint8_t raw[kNonceBytes];
+    size_t rawLen = 0;
+    if (mbedtls_base64_decode(raw, sizeof(raw), &rawLen, reinterpret_cast<const uint8_t*>(nc), strlen(nc)) != 0 ||
+        rawLen != kNonceBytes) {
+      return dropLink();
+    }
+    uint8_t nonce[kNonceBytes];
+    esp_fill_random(nonce, sizeof(nonce));
+    session.nc = nc;
+    session.np = toBase64(nonce, sizeof(nonce));
+    const std::string mac = authMac("picco");
+    if (mac.empty()) return dropLink();
+    JsonDocument reply;
+    reply["type"] = "auth_challenge";
+    reply["np"] = session.np;
+    reply["mac"] = mac;
+    sendDocument(reply);
+    return;
+  }
+
+  if (strcmp(type, "auth_proof") != 0 || session.nc.empty() || !equalConstantTime(authMac("phone"), doc["mac"] | "")) {
+    LOG_ERR("COMP", "Authentication failed");
+    return dropLink();
+  }
+  authedGen.store(session.gen);
+  JsonDocument reply;
+  reply["type"] = "auth_ok";
+  sendDocument(reply);
+  statusDirty = true;
+  if (pairing.load()) closePairing(BlePairStatus::State::Paired);
+}
+
+void dispatch(const Inbound& message) {
+  if (message.gen != connGen.load()) return;  // from an earlier link
+  if (session.gen != message.gen) session = Session{message.gen};
   JsonDocument doc;
-  if (deserializeJson(doc, message) != DeserializationError::Ok) {
-    LOG_ERR("COMP", "Dropping malformed message (%zu B)", message.size());
+  if (deserializeJson(doc, message.json) != DeserializationError::Ok) {
+    LOG_ERR("COMP", "Dropping malformed message (%zu B)", message.json.size());
+    if (!authenticated()) dropLink();
     return;
   }
   const char* type = doc["type"] | "";
-  if (strcmp(type, "hello") == 0) {
+  if (!authenticated()) {
+    // The handshake reads the server, which yieldRadio() may tear down from another task.
+    std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+    if (running.load() && stackIsOurs()) handleUnauthenticated(doc, type);
+  } else if (strcmp(type, "auth_hello") == 0) {
+    dropLink();
+  } else if (strcmp(type, "hello") == 0) {
     handleHello(doc);
   } else if (strcmp(type, "ask_delta") == 0) {
     pushAskEvent(doc, BleAskEvent::Type::Delta, "text");
@@ -445,11 +773,54 @@ void dispatch(const std::string& message) {
   } else if (strcmp(type, "voice_transcript") == 0) {
     pushAskEvent(doc, BleAskEvent::Type::VoiceTranscript, "text");
   } else if (strcmp(type, "keyboard_text") == 0) {
+    if (message.keyboard == 0 || message.keyboard != openKeyboard.load()) return;
     BleKeyboardEvent event;
     event.text = doc["text"] | "";
-    event.submit = doc["submit"] | false;
+    if (event.text.size() > kMaxKeyboardBytes) return;
+    event.id = doc["id"] | "";
+    event.submit = event.id.empty() && (doc["submit"] | false);  // dictation never submits
     if (keyboardEvents.size() >= kMaxKeyboardEvents) keyboardEvents.pop_front();
     keyboardEvents.push_back(std::move(event));
+  }
+}
+
+void endPairing(const BlePairStatus::State result) {
+  if (!pairing.load()) return;
+  closePairing(result);
+  if (!authenticated()) dropLink();
+}
+
+// Timeouts and the link rules, once per pass while the radio is up.
+void serviceLink() {
+  const uint16_t handle = connHandle.load();
+  if (session.gen != connGen.load()) session = Session{connGen.load()};
+  if (handle == BLE_HS_CONN_HANDLE_NONE) return;
+
+  ble_addr_t identity{};
+  const bool secure = linkSecure(handle, &identity);
+  if (authenticated()) {
+    if (!secure) dropLink();
+    return;
+  }
+  // Read the host task's timestamps before the clock, so neither can be ahead of it.
+  const uint32_t connectedAt = connectedMs.load();
+  const uint32_t subscribedAt = subscribedMs.load();
+  const uint32_t now = millis();
+  if (!secure) {
+    // While pairing the user is typing the code; NimBLE and the window bound that.
+    if (!pairing.load() && now - connectedAt >= kSecureTimeoutMs) dropLink();
+    return;
+  }
+  if (!session.secured) {
+    session.secured = true;
+    session.secureMs = now;
+  }
+  if (!pairing.load() && !(peerValid && sameAddress(identity, peer.id))) return dropLink();
+  if (subscribed.load()) {
+    const uint32_t since = std::min(now - session.secureMs, now - subscribedAt);
+    if (since >= kAuthTimeoutMs) dropLink();
+  } else if (now - session.secureMs >= kSubscribeTimeoutMs) {
+    dropLink();
   }
 }
 
@@ -488,13 +859,20 @@ void BleCompanion::poll(const bool suspendRadio) {
   {
     std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
     if (running.load() && !stackIsOurs()) forgetStack();
+    if (pairing.load() && millis() - pairingStartMs >= kPairingWindowMs) endPairing(BlePairStatus::State::Expired);
     if (!wanted.load()) return;
+    loadPeer();
     if (suspendRadio || pageTurnerOwnsRadio()) {
       stopRadioLocked();
       return;
     }
+    if (running.load() && !peerValid && !pairing.load()) {
+      stopRadioLocked();
+      return;
+    }
     if (running.load()) {
-      if (connHandle.load() != BLE_HS_CONN_HANDLE_NONE) {
+      serviceLink();
+      if (connHandle.load() != BLE_HS_CONN_HANDLE_NONE || pairing.load()) {
         windowStartMs = millis();
       } else if (!gpio.isUsbConnected() && millis() - windowStartMs >= kAdvertiseWindowMs) {
         LOG_INF("COMP", "No phone for %lu ms", static_cast<unsigned long>(kAdvertiseWindowMs));
@@ -507,14 +885,16 @@ void BleCompanion::poll(const bool suspendRadio) {
   }
 
   while (true) {
-    std::string message;
+    Inbound message;
     {
       std::lock_guard<std::mutex> lock(rxMutex);
       if (rxQueue.empty()) break;
       message = std::move(rxQueue.front());
       rxQueue.pop_front();
-      rxQueuedBytes -= message.size();
+      rxQueuedBytes -= message.json.size();
     }
+    std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+    if (!running.load() || !stackIsOurs()) break;
     dispatch(message);
   }
 
@@ -523,7 +903,69 @@ void BleCompanion::poll(const bool suspendRadio) {
 
 bool BleCompanion::isActive() const { return running.load(); }
 
-bool BleCompanion::isConnected() const { return linkUp(); }
+bool BleCompanion::isConnected() const { return linkUp() && authenticated(); }
+
+void BleCompanion::startPairing() {
+  std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+  loadPeer();
+  pairing.store(true);
+  pairingStartMs = millis();
+  pairResult = BlePairStatus::State::Off;
+  keyIssued = false;
+  passkeyShown.store(false);
+  if (running.load() && stackIsOurs()) setPairingGate();
+  // A connected phone makes room for the one being paired.
+  dropLink();
+  wanted.store(true);
+  idleOff = false;
+  windowStartMs = millis();
+  startNotBeforeMs = millis();
+}
+
+void BleCompanion::stopPairing() {
+  std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+  endPairing(BlePairStatus::State::Off);
+  pairResult = BlePairStatus::State::Off;
+}
+
+BlePairStatus BleCompanion::pairStatus() const {
+  using State = BlePairStatus::State;
+  if (!pairing.load()) return {pairResult, 0, confirmCode};
+  if (pageTurnerOwnsRadio()) return {State::PageTurner, 0};
+  if (!running.load()) return {State::Starting, 0};
+  if (passkeyShown.load()) return {State::Passkey, shownPasskey.load()};
+  return {keyIssued ? State::Securing : State::Waiting, 0, confirmCode};
+}
+
+bool BleCompanion::hasPairedPhone() const {
+  std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+  loadPeer();
+  return peerValid;
+}
+
+void BleCompanion::forgetPhone() {
+  std::lock_guard<std::recursive_mutex> lock(lifecycleMutex);
+  loadPeer();
+  if (!peerValid) return;
+  dropLink();
+  Preferences prefs;
+  if (!prefs.begin(kNvsSpace, false)) {
+    LOG_ERR("COMP", "Could not open NVS to forget the phone");
+    return;
+  }
+  prefs.remove(kNvsPeer);
+  prefs.end();
+  peer = Peer{};
+  peerValid = false;
+  // With the radio down the bond goes at the next start.
+  if (running.load() && stackIsOurs()) purgeForeignBonds();
+}
+
+void BleCompanion::setKeyboardOpen(const bool open) {
+  if (open && ++keyboardCounter == 0) keyboardCounter = 1;
+  openKeyboard.store(open ? keyboardCounter : 0);
+  keyboardEvents.clear();
+}
 
 void BleCompanion::setCurrentBook(const std::string& title, const std::string& author, const float progress) {
   if (title != bookTitle) statusDirty = true;
@@ -545,9 +987,7 @@ bool BleCompanion::sendAsk(const std::string& id, const std::string& payloadJson
   return sendWithPayload("ask", id, payloadJson);
 }
 bool BleCompanion::sendAskCancel(const std::string& id) { return sendWithId("ask_cancel", id); }
-bool BleCompanion::sendVoiceStart(const std::string& id, const std::string& payloadJson) {
-  return sendWithPayload("voice_start", id, payloadJson);
-}
+bool BleCompanion::sendDictateStart(const std::string& id) { return sendWithId("dictate_start", id); }
 bool BleCompanion::sendVoiceStop(const std::string& id) { return sendWithId("voice_stop", id); }
 bool BleCompanion::sendVoiceCancel(const std::string& id) { return sendWithId("voice_cancel", id); }
 
@@ -566,8 +1006,6 @@ bool BleCompanion::popKeyboardEvent(BleKeyboardEvent& out) {
   keyboardEvents.pop_front();
   return true;
 }
-
-void BleCompanion::clearKeyboardEvents() { keyboardEvents.clear(); }
 
 bool BleCompanion::takeWeatherUpdate() {
   const bool updated = weatherUpdated;

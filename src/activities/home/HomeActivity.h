@@ -28,6 +28,9 @@ class HomeActivity final : public Activity {
     return hasOpdsServers ? HomeMenuItem::OPDS_BROWSER : HomeMenuItem::NONE;
   }
   bool hasContinueReading = false;
+  uint8_t shownOrientation = 0;  // the setting the screen was laid out for
+  bool landscape = false;        // Picco's sideways home, following the reader's orientation
+  GfxRenderer::Orientation previousOrientation = GfxRenderer::Orientation::Portrait;
   int continueReadingProgress = -1;
   bool coverRendered = false;      // Track if cover has been rendered once
   bool coverBufferStored = false;  // Track if cover buffer is stored
@@ -59,6 +62,10 @@ class HomeActivity final : public Activity {
     ++i;
     if (item == HomeMenuItem::LIBRARY) return i;
     ++i;
+    if (BoardConfig::isPicco()) {
+      if (item == HomeMenuItem::ARTICLES) return i;
+      ++i;
+    }
     if (slot != HomeMenuItem::NONE && item == slot) return i;
     if (item == HomeMenuItem::PLUGINS) return 0;
     if (slot != HomeMenuItem::NONE) ++i;
@@ -74,6 +81,7 @@ class HomeActivity final : public Activity {
     int i = 0;
     if (idx == i++) return HomeMenuItem::FILE_BROWSER;
     if (idx == i++) return HomeMenuItem::LIBRARY;
+    if (BoardConfig::isPicco() && idx == i++) return HomeMenuItem::ARTICLES;
     if (slot != HomeMenuItem::NONE && idx == i++) return slot;
     if (idx == i++) return HomeMenuItem::FILE_TRANSFER;
     if (idx == i) return HomeMenuItem::SETTINGS_MENU;
@@ -82,6 +90,7 @@ class HomeActivity final : public Activity {
   void onRecentBookSelected(const std::string& path);
   void onFileBrowserOpen();
   void onLibraryOpen();
+  void onArticlesOpen();
   void onSettingsOpen();
   void onFileTransferOpen();
   void onOpdsBrowserOpen();
@@ -100,6 +109,11 @@ class HomeActivity final : public Activity {
   void drawClockAndWeatherHero(const Rect& content, int topY, int bottomY);
   void refreshWeatherNow(bool userRequested);
   void onWeatherTapped();
+  std::vector<const char*> menuLabels() const;
+  std::vector<UIIcon> menuIcons() const;
+  void drawLandscapeBook(const Rect& area);
+  bool makeArticlePicture();
+  uint32_t picturesTried = 0;  // bit per recent book, so a failing card write is not retried every loop
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -110,6 +124,7 @@ class HomeActivity final : public Activity {
         cleanInitialRefresh(cleanInitialRefresh) {}
   void onEnter() override;
   void onExit() override;
+  bool followsRotation() const override;
   void loop() override;
   void render(RenderLock&&) override;
   bool isHomeActivity() const override { return true; }

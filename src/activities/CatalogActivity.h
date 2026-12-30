@@ -29,6 +29,8 @@ class CatalogActivity : public UiListActivity {
   void render(RenderLock&& lock) override;
 
  protected:
+  // Download input consumes home gestures before ActivityManager sees them.
+  bool goHomeAfterCancel = false;
   using UiListActivity::UiListActivity;
   static constexpr freeink::ui::ActionId ACTION_SEARCH = ACTION_USER;
   static constexpr freeink::ui::ActionId ACTION_CANCEL = ACTION_USER + 1;
@@ -84,8 +86,6 @@ class CatalogActivity : public UiListActivity {
   static void onSearchEvent(const freeink::ui::ActionEvent&, void* user);
   static void onCancelEvent(const freeink::ui::ActionEvent&, void* user);
   void onDownloadProgress(size_t downloaded, size_t total);
-  // Download input consumes home gestures before ActivityManager sees them.
-  bool goHomeAfterCancel = false;
   bool searchPending = false;  // NavPrevious pressed on a searchable top row
   uint32_t downloadVisit = 0;
   int lastRenderedPercent = -1;

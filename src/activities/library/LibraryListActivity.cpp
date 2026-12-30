@@ -21,6 +21,7 @@
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
+#include "components/TitleCard.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/icons/listIcons.h"
@@ -220,12 +221,59 @@ void LibraryListActivity::refreshOverlap() {
     overlapRows[overlapCount++] = row;
   }
   std::sort(overlapRows, overlapRows + overlapCount);
+  placePins();
+}
+
+// Index rows run newest first, so the number added after a pin was opened is found by bisection. Pins keep the
+// store's order. One with no open time (stored before times were) counts from when its file was added.
+void LibraryListActivity::placePins() {
+  const int total = static_cast<int>(index.bookCount());
+  const auto addedAt = [this](const int row) -> uint32_t {
+    library::ClixRecord record{};
+    const uint16_t ordinal = index.ordinalForRow(library::SortOrder::RecentDesc, static_cast<uint16_t>(row));
+    return ordinal != 0xFFFF && index.readRecord(ordinal, record) ? record.modificationTime : 0;
+  };
+  const auto& books = RECENT_BOOKS.getBooks();
+  int newer = 0;
+  for (int pin = 0; pin < pinnedTotal; pin++) {
+    pinPositions[pin] = pin;
+    if (!isDescending(sortOrder) || !index.isOpen() || index.ranksDegraded()) continue;
+    uint32_t when = books[pinnedStoreIndices[pin]].openedAt;
+    if (when == 0 && pinnedAscRows[pin] < total) when = addedAt(total - 1 - pinnedAscRows[pin]);
+    int low = 0;
+    int high = total;
+    while (low < high) {
+      const int mid = (low + high) / 2;
+      if (addedAt(mid) > when) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    // Pinned books among those rows are placed as pins, not counted here.
+    int unpinned = low;
+    for (int i = 0; i < overlapCount; i++) {
+      if (overlapRows[i] < low) unpinned--;
+    }
+    newer = std::max(newer, unpinned);
+    pinPositions[pin] = pin + newer;
+  }
+}
+
+int LibraryListActivity::pinAt(const int entry) const {
+  const int pinned = pinnedCount();
+  if (entry < 0 || pinned == 0) return -1;
+  if (openedOnly()) return entry < pinned ? entry : -1;
+  for (int pin = 0; pin < pinned; pin++) {
+    if (pinPositions[pin] == entry) return pin;
+  }
+  return -1;
 }
 
 void LibraryListActivity::openSelectedBook() {
   std::string path;
-  if (selectedEntry() < pinnedCount()) {
-    const RecentBook* book = storeBook(selectedEntry());
+  if (pinAt(selectedEntry()) >= 0) {
+    const RecentBook* book = storeBook(pinAt(selectedEntry()));
     if (!book) return;
     path = book->path;
   } else {
@@ -286,9 +334,9 @@ void LibraryListActivity::showRecentBookOptions(const int entry) {
 
   std::string path;
   std::string title;
-  const bool isStoreRow = entry < pinnedCount();
+  const bool isStoreRow = pinAt(entry) >= 0;
   if (isStoreRow) {
-    const RecentBook* book = storeBook(entry);
+    const RecentBook* book = storeBook(pinAt(entry));
     if (!book) return;
     path = book->path;
     title = book->title;
@@ -340,8 +388,8 @@ void LibraryListActivity::showRecentBookOptions(const int entry) {
 #if FREEINK_CAP_TOUCH
 void LibraryListActivity::swipeDelete(const int entry) {
   activeNav().selected = entry + 1;
-  if (isRecentSort(sortOrder) && entry < pinnedCount()) {
-    const RecentBook* book = storeBook(entry);
+  if (isRecentSort(sortOrder) && pinAt(entry) >= 0) {
+    const RecentBook* book = storeBook(pinAt(entry));
     if (book) promptDeleteBookByPath(book->path, book->title);
   } else {
     promptDeleteBook(entry);
@@ -465,7 +513,7 @@ void LibraryListActivity::openSearch() {
   // was built, tested on device and removed: a letter you can see but cannot
   // reach reads as a broken keyboard, and the eye keeps returning to it.
   auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_LIBRARY_SEARCH), query, 48,
-                                                           InputType::Text);
+                                                           InputType::Text, /*dictation=*/true);
   if (!keyboard) {
     LOG_ERR("LIB", "OOM: search keyboard");
     return;
@@ -554,7 +602,10 @@ int LibraryListActivity::rowFor(const int entry) const {
   }
   const int pinned = pinnedCount();
   if (pinned == 0) return entry;
-  int row = entry - pinned;
+  int row = entry;
+  for (int pin = 0; pin < pinned; pin++) {
+    if (pinPositions[pin] < entry) row--;
+  }
   for (int i = 0; i < overlapCount; i++) {
     if (overlapRows[i] <= row) row++;
   }
@@ -772,8 +823,8 @@ bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::s
   title.clear();
   author.clear();
   if (fileName) fileName->clear();
-  if (entry < pinnedCount()) {
-    const RecentBook* book = storeBook(entry);
+  if (pinAt(entry) >= 0) {
+    const RecentBook* book = storeBook(pinAt(entry));
     if (!book) return false;
     title = book->title;
     author = book->author;
@@ -1074,38 +1125,9 @@ bool LibraryListActivity::paintBookCard(fui::DrawTarget& target, fui::Rect rect,
   target.line(fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.y + 2)},
               fui::Point{static_cast<int16_t>(rect.x + kSpineX), static_cast<int16_t>(rect.bottom() - 2)}, 1, black);
 
-  // Editorial typographic bookplate card: bold wrapped title on top, short ink rule, author at bottom.
-  const int16_t innerX = static_cast<int16_t>(rect.x + kSpineX + 7);
-  const int16_t innerW = static_cast<int16_t>(rect.width - kSpineX - 13);
-  const int16_t padTop = 10;
-  const int16_t padBottom = 9;
-
-  titleStyle = fui::textStyleWithForeground(titleStyle, black);
-  titleStyle.bold = true;
-  titleStyle.align = fui::TextAlign::Left;
-  titleStyle.maxLines = 4;
-
-  authorStyle = fui::textStyleWithForeground(authorStyle, black);
-  authorStyle.bold = false;
-  authorStyle.align = fui::TextAlign::Left;
-  authorStyle.maxLines = 2;
-
-  const int16_t authorLineH = target.lineHeight(authorStyle.font);
-  const int16_t authorBoxH = static_cast<int16_t>(authorLineH * 2);
-  const int16_t authorY = static_cast<int16_t>(rect.bottom() - padBottom - authorBoxH);
-  const int16_t ruleY = static_cast<int16_t>(authorY - 7);
-  const int16_t titleY = static_cast<int16_t>(rect.y + padTop);
-  const int16_t titleH = std::max<int16_t>(16, static_cast<int16_t>(ruleY - titleY - 6));
-
-  if (!winTitles[slot].empty()) {
-    target.text(fui::Rect{innerX, titleY, innerW, titleH}, winTitles[slot].c_str(), titleStyle);
-  }
-
-  target.fill(fui::Rect{innerX, ruleY, std::min<int16_t>(28, innerW), 2}, black);
-
-  if (slot < static_cast<int>(winAuthors.size()) && !winAuthors[slot].empty()) {
-    target.text(fui::Rect{innerX, authorY, innerW, authorBoxH}, winAuthors[slot].c_str(), authorStyle);
-  }
+  const Rect text{rect.x + kSpineX + 5, rect.y + 10, rect.width - kSpineX - 9, rect.height - 19};
+  title_card::draw(renderer, text, winTitles[slot],
+                   slot < static_cast<int>(winAuthors.size()) ? winAuthors[slot] : std::string());
   return true;
 }
 
@@ -1152,8 +1174,8 @@ void LibraryListActivity::buildBookGrid(UiScreen& screen) {
 
     bookPath.clear();
     const RecentBook* rb = nullptr;
-    if (entry < pinnedCount()) {
-      rb = storeBook(entry);
+    if (pinAt(entry) >= 0) {
+      rb = storeBook(pinAt(entry));
       if (rb) bookPath = rb->path;
     } else if (index.isOpen()) {
       const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
@@ -1257,9 +1279,8 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
   const Rect area = UITheme::getContentArea(renderer);
   const auto bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - area.y - area.height);
   buildHeader(screen);
-  screen.setContentMarginFromScreen(
-      fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                  static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight), 0});
+  screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
+                                                static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight), 0});
 
   if (!degraded) buildTabBar(screen);
   if (bookRowCount() == 0) {

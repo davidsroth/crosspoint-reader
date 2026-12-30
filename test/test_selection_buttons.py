@@ -118,9 +118,13 @@ popup_harness = r"""
 #include <functional>
 #include <vector>
 struct RenderLock { ~RenderLock() {} };
-struct Input { bool touch = false, back = false, confirm = false, outsideTap = false;
+struct MappedInputManager {
+  enum class Button { PageBack, PageForward };
+  bool touch = false, back = false, confirm = false, outsideTap = false, pageBack = false, pageForward = false;
   bool hasTouch() const { return touch; }
+  bool wasPressed(Button b) const { return b == Button::PageForward ? pageForward : pageBack; }
 };
+using Input = MappedInputManager;
 struct Popup {
   bool active = true;
   std::atomic<int> selectedIndex{0};
@@ -141,6 +145,9 @@ struct ClipSelectionActivity {
   Popup actionPopup;
   Input mappedInput;
   int cancellations = 0;
+  int rangeStart = -1, currentPageOffset = 0, sentenceSteps = 0;
+  void stepSentence(int direction) { sentenceSteps += direction; }
+  void moveToPage(int pageOffset) { currentPageOffset = pageOffset; }
   void requestUpdate() {}
   void cancel() { ++cancellations; }
   void loopButtons() {
@@ -188,6 +195,19 @@ int main() {
   usable.mappedInput.back = false;
   usable.loop();
   assert(usable.cancellations == 0);
+
+  // Touch boards: the page buttons turn the page, or grow a selection by sentences.
+  usable.mappedInput.touch = true;
+  usable.mappedInput.pageForward = true;
+  usable.loop();
+  assert(usable.currentPageOffset == 1 && usable.sentenceSteps == 0);
+  usable.rangeStart = 0;
+  usable.loop();
+  assert(usable.currentPageOffset == 1 && usable.sentenceSteps == 1);
+  usable.mappedInput.pageForward = false;
+  usable.mappedInput.pageBack = true;
+  usable.loop();
+  assert(usable.sentenceSteps == 0);
 }
 """
 with tempfile.TemporaryDirectory() as directory:

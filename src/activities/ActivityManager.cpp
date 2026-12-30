@@ -22,6 +22,8 @@
 #include "browser/OpdsBookBrowserActivity.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UiAppHelpers.h"
+#include "home/ArticlesActivity.h"
+#include "home/BooksActivity.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
 #include "home/HomeActivity.h"
@@ -386,8 +388,13 @@ void ActivityManager::goToBrowser() {
   }
 }
 
-void ActivityManager::goToPlugins() {
-  replaceActivity(std::make_unique<PluginCatalogActivity>(renderer, mappedInput, /*rootMode=*/true));
+void ActivityManager::goToBooks() { replaceActivity(std::make_unique<BooksActivity>(renderer, mappedInput)); }
+
+void ActivityManager::goToArticles() { replaceActivity(std::make_unique<ArticlesActivity>(renderer, mappedInput)); }
+
+void ActivityManager::goToPlugins(std::string openPlugin, const bool syncNew) {
+  replaceActivity(std::make_unique<PluginCatalogActivity>(renderer, mappedInput, /*rootMode=*/true,
+                                                          std::move(openPlugin), syncNew));
 }
 
 bool ActivityManager::goToReader(std::string path, const bool allowFastInitialRefresh) {
@@ -434,6 +441,8 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
       initialMenuItem = HomeMenuItem::FILE_BROWSER;
     } else if (activityName == "Library") {
       initialMenuItem = HomeMenuItem::LIBRARY;
+    } else if (activityName == "Articles") {
+      initialMenuItem = HomeMenuItem::ARTICLES;
     } else if (activityName == "PluginCatalog") {
       initialMenuItem = HomeMenuItem::PLUGINS;
     } else if (activityName == "OpdsBookBrowser") {
@@ -504,6 +513,8 @@ bool ActivityManager::preventAutoSleep() const { return currentActivity && curre
 bool ActivityManager::requiresExclusiveStorageLoop() const {
   return currentActivity && currentActivity->requiresExclusiveStorageLoop();
 }
+
+bool ActivityManager::followsRotation() const { return currentActivity && currentActivity->followsRotation(); }
 
 bool ActivityManager::isReaderActivity() const {
   return std::any_of(stackActivities.begin(), stackActivities.end(),

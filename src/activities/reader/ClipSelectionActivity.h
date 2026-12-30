@@ -36,6 +36,9 @@ class ClipSelectionActivity final : public Activity {
                         std::span<const std::unique_ptr<Page>> borrowedPages, int marginLeft, int marginTop,
                         Selection selection, int initialX = -1, int initialY = -1);
 
+  // Borrowed pages normally offer only "Look up". This adds "Ask AI".
+  void allowAsk() { askAllowed = true; }
+
   // Restore a previous selection (page offsets relative to the first page) on enter.
   void setInitialSelection(const Selection& selection) { initialSelection = selection; }
 
@@ -67,8 +70,14 @@ class ClipSelectionActivity final : public Activity {
   size_t pageCount() const { return borrowedPages.empty() ? pages.size() : borrowedPages.size(); }
   const Page& pageAt(size_t index) const { return *(borrowedPages.empty() ? pages[index] : borrowedPages[index]); }
   bool isLookup() const { return mode != Mode::Clip; }
-  int firstAction() const { return lookupAvailable ? 0 : 1; }
-  int actionCount() const { return mode == Mode::DefinitionLookup ? 1 : (librarianAvailable ? 4 : 3) - firstAction(); }
+  // Fills the action bar's choices, left to right, and returns how many. The close key is not one of them.
+  int actions(std::array<ClippingResult::Action, 4>& out) const;
+  int actionCount() const {
+    std::array<ClippingResult::Action, 4> unused;
+    return actions(unused);
+  }
+  int barGap() const;
+  Rect closeRect() const;
   int actionAt(int x, int y) const;
   int closestInRow(uint16_t row, int centerX) const;
   int wordAt(int x, int y) const;
@@ -78,6 +87,10 @@ class ClipSelectionActivity final : public Activity {
   bool isWithinCurrentPageEndDwellSlop(int x, int y) const;
   void moveVertical(int direction);
   void selectIndex(int index);
+  bool endsSentence(int index) const;
+  bool startsSentence(int index) const { return index == 0 || endsSentence(index - 1); }
+  // Moves the free end of the selection by one sentence, keeping the word first picked in it.
+  void stepSentence(int direction);
   void moveToPage(int pageOffset);
   void confirmSelection(ClippingResult::Action action = ClippingResult::Action::Clip);
   void loopButtons();
@@ -90,7 +103,9 @@ class ClipSelectionActivity final : public Activity {
   int textXOffset() const;
   void cancel();
   bool buildSelectedText(int first, int last, std::string& text) const;
-  void drawSelection() const;
+  // highlightOnly: no handles, action bar or cursor box.
+  void drawSelection(bool highlightOnly = false) const;
+  void paintPageWithSelection(bool highlightOnly) const;
   bool renderIncremental();
   void ditherGapBetween(const WordBox& a, const WordBox& b, int offsetX, int offset) const;
 
@@ -104,6 +119,7 @@ class ClipSelectionActivity final : public Activity {
   const Mode mode;
   bool lookupAvailable = false;
   bool librarianAvailable = false;
+  bool askAllowed = false;
   OptionPopup actionPopup;
   // ponytail: retain 16 button frames during refresh; increase only if overflow is observed.
   std::array<uint8_t, 16> pendingButtons{};

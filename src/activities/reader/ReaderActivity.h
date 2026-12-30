@@ -67,6 +67,7 @@ class ReaderActivity : public Activity {
   virtual void onEndOfBookRendered() {}
 
   bool handleBackNavigation();
+  void leaveBook();
 #if FREEINK_CAP_TOUCH
   // Runs the tapped grid cell's action when it is not a page turn or menu open
   // (those use the regular touch paths). True when the tap was consumed.

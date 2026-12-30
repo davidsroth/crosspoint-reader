@@ -13,10 +13,10 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "WifiCredentialStore.h"
-#include "network/BleCompanion.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "network/BleCompanion.h"
 #include "util/PluginEvents.h"
 
 namespace fui = freeink::ui;
@@ -252,8 +252,8 @@ void WifiSelectionActivity::processWifiScanResults() {
     const bool alreadyVisible = std::any_of(networks.begin(), networks.end(), [&cred](const WifiNetworkInfo& net) {
       if (net.ssid == cred->ssid) return true;
       auto matched = WIFI_STORE.findCredential(net.ssid);
-      return matched && matched->password == cred->password && net.ssid.size() != 0 &&
-             net.hasSavedPassword && (net.ssid.find(cred->ssid.substr(0, std::min<size_t>(4, cred->ssid.size()))) == 0);
+      return matched && matched->password == cred->password && net.ssid.size() != 0 && net.hasSavedPassword &&
+             (net.ssid.find(cred->ssid.substr(0, std::min<size_t>(4, cred->ssid.size()))) == 0);
     });
     if (!alreadyVisible) {
       WifiNetworkInfo savedEntry;
@@ -386,7 +386,7 @@ void WifiSelectionActivity::promptHiddenSsid() {
   startActivityForResult(std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_ENTER_WIFI_SSID),
                                                                  "",  // No initial text
                                                                  32,  // Max SSID length (IEEE 802.11: 32 bytes)
-                                                                 InputType::Text),
+                                                                 InputType::Text, /*dictation=*/true),
                          [this](const ActivityResult& result) {
                            if (result.isCancelled) {
                              state = WifiSelectionState::NETWORK_LIST;

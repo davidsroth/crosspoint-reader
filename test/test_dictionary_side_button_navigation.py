@@ -51,6 +51,8 @@ harness = r"""
 namespace BoardConfig {
   bool isOnePage() { return false; }
   bool isMetalioEInk4Plus() { return false; }
+  bool picco = false;
+  bool isPicco() { return picco; }
 }
 #include "MappedInputManager.h"
 #include "util/ButtonNavigator.h"
@@ -111,7 +113,8 @@ int main() {
       {false, true, true, true},
   };
   int checks = 0;
-  for (bool touch : {false, true}) {
+  for (bool picco : {false, true}) for (bool touch : {false, true}) {
+    BoardConfig::picco = picco;
     gpio.touch = touch;
     for (bool frontFollow : {false, true}) {
       SETTINGS.frontButtonFollowOrientation = frontFollow;
@@ -143,6 +146,12 @@ int main() {
                 case CrossPointSettings::NEXT_NEXT: sideNext = up || down; break;
                 case CrossPointSettings::PREV_PREV: sidePrev = up || down; break;
                 default: break;
+              }
+              // Picco side buttons below the screen: the upper (now right-hand) button goes forward.
+              if (picco && orientation == GfxRenderer::LandscapeClockwise &&
+                  (layout == CrossPointSettings::PREV_NEXT || layout == CrossPointSettings::NEXT_PREV)) {
+                sidePrev = down;
+                sideNext = up;
               }
               const bool next = sideNext || physical == (swapFront ? HalGPIO::BTN_LEFT : HalGPIO::BTN_RIGHT);
               const bool prev = sidePrev || physical == (swapFront ? HalGPIO::BTN_RIGHT : HalGPIO::BTN_LEFT);
@@ -197,7 +206,7 @@ int main() {
       }
     }
   }
-  assert(checks == 1120);
+  assert(checks == 2 * 1120);
 }
 """
 
@@ -214,4 +223,4 @@ with tempfile.TemporaryDirectory() as directory:
     )
     subprocess.run([str(tmp / "dictionary_buttons")], check=True)
 
-print("Passed: 1,120 dictionary mapping combinations, press/hold/release, and page boundaries")
+print("Passed: 2,240 dictionary mapping combinations, press/hold/release, and page boundaries")

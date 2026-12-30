@@ -30,7 +30,7 @@ bool readTime(struct tm& out) {
 void DeskClockActivity::onEnter() {
   Activity::onEnter();
   previousOrientation = renderer.getOrientation();
-  renderer.setOrientation(GfxRenderer::Orientation::LandscapeCounterClockwise);
+  renderer.setOrientation(GfxRenderer::Orientation::LandscapeClockwise);
   shownMinute = shownHour = -1;
   HomeWeatherStore store;
   store.loadConfig();

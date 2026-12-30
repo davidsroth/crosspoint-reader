@@ -660,9 +660,13 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
       return;
     }
     if (clipping.action == ClippingResult::Action::AskAi) {
-      auto extractPageText = [](const Page* p) -> std::string {
+      // The page's words as one string. `startAt` and `endAt` get the byte where word `firstWord` starts and word
+      // `lastWord` ends, counting words as ClipSelectionActivity does.
+      auto extractPageText = [](const Page* p, const int firstWord = -1, size_t* startAt = nullptr,
+                                const int lastWord = -1, size_t* endAt = nullptr) -> std::string {
         if (!p) return {};
         std::string out;
+        int index = 0;
         for (const auto& element : p->elements) {
           if (element->getTag() != TAG_PageLine) continue;
           const auto& line = static_cast<const PageLine&>(*element);
@@ -672,7 +676,11 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
             const char* w = block->wordText(i);
             if (!w || !*w) continue;
             if (!out.empty()) out.push_back(' ');
+            const bool counted = clippingText::hasVisibleText(w);
+            if (counted && startAt && index == firstWord) *startAt = out.size();
             out.append(w);
+            if (counted && endAt && index == lastWord) *endAt = out.size();
+            if (counted) ++index;
           }
         }
         return out;
@@ -701,35 +709,24 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
           prevText = extractPageText(prevP.get());
         }
         auto startP = section->loadPage(startPage);
-        const std::string startPageText = extractPageText(startP.get());
-        std::string endPageText = startPageText;
-        if (endPage != startPage && endPage < section->pageCount) {
+        // By word position, not by searching: the highlighted words may occur elsewhere on the page.
+        size_t hitStart = std::string::npos;
+        size_t hitEnd = std::string::npos;
+        const std::string startPageText = extractPageText(startP.get(), clipping.startWordIndex, &hitStart);
+        std::string endPageText;
+        if (endPage < section->pageCount) {
           auto endP = section->loadPage(endPage);
-          endPageText = extractPageText(endP.get());
+          endPageText = extractPageText(endP.get(), -1, nullptr, clipping.endWordIndex, &hitEnd);
         }
         std::string nextText;
         if (endPage + 1 < section->pageCount) {
           auto nextP = section->loadPage(endPage + 1);
           nextText = extractPageText(nextP.get());
         }
-        const size_t hitStart =
-            !askCtx.selection.empty()
-                ? startPageText.find(askCtx.selection.substr(0, std::min<size_t>(48, askCtx.selection.size())))
-                : std::string::npos;
-        if (hitStart != std::string::npos) {
-          askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") + startPageText.substr(0, hitStart);
-        } else {
-          askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") + startPageText;
-        }
-        const std::string tailNeedle =
-            askCtx.selection.size() > 48 ? askCtx.selection.substr(askCtx.selection.size() - 48) : askCtx.selection;
-        const size_t hitEnd = !tailNeedle.empty() ? endPageText.rfind(tailNeedle) : std::string::npos;
-        if (hitEnd != std::string::npos) {
-          const size_t afterPos = hitEnd + tailNeedle.size();
-          askCtx.contextAfter = endPageText.substr(afterPos) + (nextText.empty() ? "" : "\n") + nextText;
-        } else {
-          askCtx.contextAfter = endPageText + (nextText.empty() ? "" : "\n") + nextText;
-        }
+        askCtx.contextBefore = prevText + (prevText.empty() ? "" : "\n") +
+                               startPageText.substr(0, hitStart == std::string::npos ? startPageText.size() : hitStart);
+        askCtx.contextAfter = (hitEnd == std::string::npos ? std::string() : endPageText.substr(hitEnd)) +
+                              (nextText.empty() ? "" : "\n") + nextText;
       }
 
       auto ask = makeUniqueNoThrow<LibrarianAskActivity>(renderer, mappedInput, std::move(askCtx));
@@ -1586,6 +1583,20 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     }
     case EpubReaderMenuActivity::MenuAction::DICTIONARY: {
       openDictionaryWordSelect();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::LOCK_ART: {
+      if (!epub) break;
+      LibrarianAskContext artCtx;
+      artCtx.bookTitle = epub->getTitle();
+      artCtx.bookAuthor = epub->getAuthor();
+      artCtx.artBookPath = epub->getPath();
+      auto art = makeUniqueNoThrow<LibrarianAskActivity>(renderer, mappedInput, std::move(artCtx));
+      if (!art) {
+        LOG_ERR("LIB", "OOM: lock screen art");
+        break;
+      }
+      startActivityForResult(std::move(art), [this](const ActivityResult&) { requestUpdate(); });
       break;
     }
     case EpubReaderMenuActivity::MenuAction::DISPLAY_QR: {

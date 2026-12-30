@@ -15,6 +15,7 @@
 
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
+#include "components/icons/article.h"
 #include "components/icons/blocks.h"
 #include "components/icons/book.h"
 #include "components/icons/bookmark.h"
@@ -56,6 +57,8 @@ const uint8_t* iconForName(UIIcon icon) {
       return WifiIcon;
     case UIIcon::Hotspot:
       return HotspotIcon;
+    case UIIcon::Text:
+      return ArticleIcon;
     case UIIcon::Bookmark:
       return BookmarkIcon;
     case UIIcon::Blocks:
@@ -322,20 +325,30 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
                                const std::function<UIIcon(int index)>& rowIcon) const {
   if (buttonCount <= 0) return;
 
-  // Subtle divider above the bottom icon dock.
-  renderer.fillRect(rect.x, rect.y - 12, rect.width, 1, true);
+  // A tall rect is a rail down the side of a landscape screen.
+  const bool rail = rect.height > rect.width;
+  // Subtle divider between the icons and the rest of the screen.
+  if (rail) {
+    // On the edge that faces the content.
+    renderer.fillRect(rect.x < renderer.getScreenWidth() / 2 ? rect.x + rect.width - 1 : rect.x, rect.y, 1, rect.height,
+                      true);
+  } else {
+    renderer.fillRect(rect.x, rect.y - 12, rect.width, 1, true);
+  }
 
-  const int slotW = rect.width / buttonCount;
+  const int slotW = rail ? rect.width : rect.width / buttonCount;
+  const int slotH = rail ? rect.height / buttonCount : rect.height;
   const int pillW = std::min(slotW - 12, 64);
-  const int pillH = std::max(mainMenuIconSize + 16, rect.height - 8);
+  const int pillH = rail ? std::min(slotH - 12, 64) : std::max(mainMenuIconSize + 16, rect.height - 8);
 
   for (int i = 0; i < buttonCount; ++i) {
-    const int slotX = rect.x + i * slotW;
+    const int slotX = rail ? rect.x : rect.x + i * slotW;
+    const int slotY = rail ? rect.y + i * slotH : rect.y;
     const bool selected = selectedIndex == i;
 
     if (selected) {
       const int pillX = slotX + (slotW - pillW) / 2;
-      const int pillY = rect.y + (rect.height - pillH) / 2;
+      const int pillY = slotY + (slotH - pillH) / 2;
       renderer.fillRoundedRect(pillX, pillY, pillW, pillH, 10, Color::LightGray);
     }
 
@@ -344,7 +357,7 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
       const uint8_t* iconBitmap = iconForName(icon);
       if (iconBitmap != nullptr) {
         const int iconX = slotX + (slotW - mainMenuIconSize) / 2;
-        const int iconY = rect.y + (rect.height - mainMenuIconSize) / 2;
+        const int iconY = slotY + (slotH - mainMenuIconSize) / 2;
         renderer.drawIcon(iconBitmap, iconX, iconY, mainMenuIconSize);
       }
     }

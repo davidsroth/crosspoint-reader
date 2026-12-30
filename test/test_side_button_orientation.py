@@ -47,6 +47,8 @@ namespace BoardConfig {
   bool onePage = false;
   bool isOnePage() { return onePage; }
   bool isMetalioEInk4Plus() { return false; }
+  bool picco = false;
+  bool isPicco() { return picco; }
 }
 #define private public
 #include "MappedInputManager.h"
@@ -143,7 +145,8 @@ int main() {
       {false, false, true, false},
       {false, true, true, true},
   };
-  for (bool touch : {false, true}) {
+  for (bool picco : {false, true}) for (bool touch : {false, true}) {
+    BoardConfig::picco = picco;
     gpio.touch = touch;
     for (bool front : {false, true}) {
       SETTINGS.frontButtonFollowOrientation = front;
@@ -153,6 +156,9 @@ int main() {
         assert(!migrate(false, side));
         for (int orientation = 0; orientation < 4; ++orientation) {
           renderer.orientation = static_cast<GfxRenderer::Orientation>(orientation);
+          // Picco side buttons below the screen: the upper (now right-hand) button goes forward and down,
+          // whatever the follow-orientation and PREV_NEXT/NEXT_PREV settings say.
+          const bool below = picco && renderer.orientation == GfxRenderer::LandscapeClockwise;
           const bool swapSide = expectedSideSwaps[side][orientation];
           const bool swapNav = (touch || front) && (renderer.orientation == GfxRenderer::PortraitInverted ||
                                                    renderer.orientation == GfxRenderer::LandscapeCounterClockwise);
@@ -189,18 +195,24 @@ int main() {
                 case CrossPointSettings::PREV_PREV: prev = up || down; break;
                 default: break;
               }
+              if (below && (layout == CrossPointSettings::PREV_NEXT || layout == CrossPointSettings::NEXT_PREV)) {
+                prev = down;
+                next = up;
+              }
+              const bool goesUp = below ? down : up;
+              const bool goesDown = below ? up : down;
               const auto turn = detectPageTurn(input);
               assert(turn.prev == (prev || physical == (swapNav ? HalGPIO::BTN_RIGHT : HalGPIO::BTN_LEFT)));
               assert(turn.next == (next || physical == (swapNav ? HalGPIO::BTN_LEFT : HalGPIO::BTN_RIGHT)));
               for (auto query : {&HalGPIO::wasPressed, &HalGPIO::wasReleased, &HalGPIO::isPressed}) {
                 assert(input.mapButton(Button::PageBack, query) == prev);
                 assert(input.mapButton(Button::PageForward, query) == next);
-                assert(input.mapButton(Button::Up, query) == up);
-                assert(input.mapButton(Button::Down, query) == down);
-                const bool navPrevious = swapNav ? (down || physical == HalGPIO::BTN_RIGHT)
-                                                 : (up || physical == HalGPIO::BTN_LEFT);
-                const bool navNext = swapNav ? (up || physical == HalGPIO::BTN_LEFT)
-                                             : (down || physical == HalGPIO::BTN_RIGHT);
+                assert(input.mapButton(Button::Up, query) == goesUp);
+                assert(input.mapButton(Button::Down, query) == goesDown);
+                const bool navPrevious = swapNav ? (goesDown || physical == HalGPIO::BTN_RIGHT)
+                                                 : (goesUp || physical == HalGPIO::BTN_LEFT);
+                const bool navNext = swapNav ? (goesUp || physical == HalGPIO::BTN_LEFT)
+                                             : (goesDown || physical == HalGPIO::BTN_RIGHT);
                 assert(input.mapButton(Button::NavPrevious, query) == navPrevious);
                 assert(input.mapButton(Button::NavNext, query) == navNext);
                 ++checks;
@@ -211,7 +223,7 @@ int main() {
       }
     }
   }
-  assert(checks == 3360);
+  assert(checks == 2 * 3360);
 }
 """
 with tempfile.TemporaryDirectory() as directory:
@@ -221,4 +233,4 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I" + directory,
                     "-I" + str(ROOT / "src"), "-I" + str(ROOT / "freeink-sdk/libs/ui/FreeInkUI/include"), str(tmp / "orientation.cpp"), "-o", str(tmp / "orientation")], check=True)
     subprocess.run([str(tmp / "orientation")], check=True)
-print("Passed: front/side page turns, 3,360 button mappings, legacy settings, and all 16 rotation previews")
+print("Passed: front/side page turns, 6,720 button mappings (incl. Picco), legacy settings, and all 16 rotation previews")

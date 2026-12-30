@@ -25,6 +25,7 @@ enum class SettingAction {
   OPDSBrowser,
   Network,
   Bluetooth,
+  PairPhone,
   ClearCache,
   RefreshLibrary,
   CheckForUpdates,

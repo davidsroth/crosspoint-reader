@@ -1,6 +1,7 @@
 #include "HomeActivity.h"
 
 #include <Bitmap.h>
+#include <BoardConfig.h>
 #include <CoverToBmpConverter.h>
 #include <Epub.h>
 #include <FsHelpers.h>
@@ -34,11 +35,16 @@
 #include "activities/demos/DeskClockActivity.h"
 #endif
 #include "activities/network/WifiSelectionActivity.h"
+#include "activities/reader/LibrarianAskActivity.h"
+#include "activities/reader/ReaderUtils.h"
+#include "components/BookCard.h"
 #include "components/HomeClockAssets.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/BleCompanion.h"
+#include "util/ArticleThumb.h"
 #include "util/BookProgress.h"
+#include "util/Sideways.h"
 
 namespace {
 Rect homeBottomBarRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
@@ -69,6 +75,32 @@ int homeCoverTop(const Rect& content, int pageHeight, const ThemeMetrics& metric
   const int heroVisualBottom = hero.y + std::max(0, (hero.height - kHeroHeight) / 2) - 4 + kHeroHeight;
   const int gapSpace = bar.y - heroVisualBottom - metrics.homeCoverTileHeight;
   return heroVisualBottom + std::max(0, gapSpace / 2);
+}
+
+// Landscape, left to right: the clock, the current book large, and an icon rail on the right edge. The clock is
+// centred in the space left of the book, and the book keeps the same distance from the rail as the clock's text.
+constexpr int kRailW = 80;
+constexpr int kStatusBandH = 44;  // ActivityManager opens the light panel on taps up here
+constexpr int kBookRailGap = 66;
+constexpr int kBookW = 246;
+constexpr int kBookH = 410;
+
+struct LandscapeHome {
+  Rect clock;
+  Rect books;
+  Rect rail;
+};
+
+LandscapeHome landscapeHome(const Rect& content) {
+  const int railX = content.x + content.width - kRailW;
+  const int bookLeft = railX - kBookRailGap - kBookW;
+  return {Rect{content.x, content.y, bookLeft - content.x, content.height},
+          Rect{bookLeft, content.y, kBookW, content.height},
+          Rect{railX, content.y + kStatusBandH, kRailW, content.height - kStatusBandH}};
+}
+
+Rect landscapeBookRect(const Rect& area) {
+  return Rect{area.x + (area.width - kBookW) / 2, area.y + (area.height - kBookH) / 2 + 2, kBookW, kBookH};
 }
 
 Rect homeWeatherTapRect(const Rect& content, int pageHeight, const ThemeMetrics& metrics) {
@@ -135,7 +167,7 @@ int64_t currentUtcEpoch() {
 }  // namespace
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = BoardConfig::isPicco() ? 5 : 4;  // File Browser, Library, Articles (Picco), File transfer, Settings
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -373,8 +405,15 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
   return gridChanged;
 }
 
+bool HomeActivity::followsRotation() const {
+  // Only the Lyra themes have a sideways Home to turn to.
+  return BoardConfig::isPicco() &&
+         (SETTINGS.uiTheme == CrossPointSettings::LYRA || SETTINGS.uiTheme == CrossPointSettings::LYRA_3_COVERS);
+}
+
 void HomeActivity::onEnter() {
   Activity::onEnter();
+  picturesTried = 0;
 
   hasOpdsServers = OPDS_STORE.hasServers();
   // Plugin System is the global opt-in. Once enabled, expose the Plugins entry
@@ -383,12 +422,16 @@ void HomeActivity::onEnter() {
   hasPlugins = SETTINGS.pluginsEnabled != 0;
 
   const auto& metrics = UITheme::getInstance().getMetrics();
+  previousOrientation = renderer.getOrientation();
+  shownOrientation = SETTINGS.orientation;
+  if (followsRotation()) ReaderUtils::applyOrientation(renderer, shownOrientation);
+  landscape = followsRotation() && piccoSideways();
   if (UITheme::getInstance().hasCoverGridHome()) {
     // Screen-lifetime interaction tables and component properties exceed the stack budget.
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "OOM: cover grid UI; using standard home");
   }
-  loadRecentBooks(coverGridUi ? CoverGridHomeUi::MAX_BOOKS : metrics.homeRecentBooksCount);
+  loadRecentBooks(coverGridUi ? CoverGridHomeUi::MAX_BOOKS : landscape ? 1 : metrics.homeRecentBooksCount);
   hasContinueReading = !recentBooks.empty();
   if (coverGridUi) {
     fillCoverGridFromLibrary();
@@ -425,6 +468,7 @@ void HomeActivity::onEnter() {
 
 void HomeActivity::onExit() {
   Activity::onExit();
+  renderer.setOrientation(previousOrientation);
 
   coverGridUi.reset();
 
@@ -627,7 +671,43 @@ void HomeActivity::drawClockAndWeatherHero(const Rect& content, int topY, int bo
   renderer.drawText(UI_10_FONT_ID, detailsX, weatherY + condH + 2, subLine, true);
 }
 
+// One picture per pass, so buttons and taps still get through.
+bool HomeActivity::makeArticlePicture() {
+  if (!followsRotation()) return false;  // only the themes that draw these cards
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  int width = kBookW, height = kBookH;
+  if (!landscape) {
+    if (SETTINGS.uiTheme != CrossPointSettings::LYRA_3_COVERS) return false;
+    const Rect content = UITheme::getInstance().getContentArea(renderer);
+    width = (content.width - 2 * metrics.contentSidePadding) / 3 - 16;  // the theme's card
+    height = metrics.homeCoverHeight;
+  }
+  height = book_card::pictureHeight(height);
+  for (size_t i = 0; i < recentBooks.size() && i < 32; ++i) {
+    const RecentBook& book = recentBooks[i];
+    if ((picturesTried & (1U << i)) != 0 || !articleThumb::isArticle(book.path) ||
+        Storage.exists(articleThumb::path(book.path, width, height).c_str()))
+      continue;
+    picturesTried |= 1U << i;
+    articleThumb::make(book.path, width, height);
+    {
+      RenderLock lock;
+      freeCoverBuffer();
+      coverRendered = false;
+    }
+    requestUpdate();
+    return true;
+  }
+  return false;
+}
+
 void HomeActivity::loop() {
+  // Turned: lay the whole screen out again, as books and their thumbnails differ between the two.
+  if (followsRotation() && SETTINGS.orientation != shownOrientation) {
+    activityManager.goHome();
+    return;
+  }
+  if (recentsLoaded && makeArticlePicture()) return;
   if (bleCompanion.takeWeatherUpdate()) {
     {
       RenderLock lock;
@@ -652,6 +732,9 @@ void HomeActivity::loop() {
         break;
       case HomeMenuItem::LIBRARY:
         onLibraryOpen();
+        break;
+      case HomeMenuItem::ARTICLES:
+        onArticlesOpen();
         break;
       case HomeMenuItem::PLUGINS:
         onPluginsOpen();
@@ -781,9 +864,11 @@ void HomeActivity::loop() {
   const Rect content = UITheme::getInstance().getContentArea(renderer);
   const int screenHeight = renderer.getScreenHeight();
 
+  const LandscapeHome side = landscapeHome(content);
 #if FREEINK_DEVICE_PICCO
   // Tap the big clock for the landscape desk clock.
-  Rect clockRect = homeWeatherTapRect(content, screenHeight, metrics);
+  Rect clockRect = homeWeatherTapRect(landscape ? side.clock : content, screenHeight, metrics);
+  if (landscape) clockRect.y = side.clock.y + (side.clock.height - 238) / 2 - 4 + 174;
   int clockCol = -1;
   if (mappedInput.colTouch(clockCol, clockRect.x, clockRect.width, 1, clockRect.y - 174, clockRect.y - 30,
                            clockRect.width) == MappedInputManager::RowTouch::Tap) {
@@ -794,12 +879,41 @@ void HomeActivity::loop() {
 #endif
 
   // Tap weather strip to refresh live weather.
-  const Rect weatherRect = homeWeatherTapRect(content, screenHeight, metrics);
+  Rect weatherRect = homeWeatherTapRect(landscape ? side.clock : content, screenHeight, metrics);
+  if (landscape) weatherRect.y = side.clock.y + (side.clock.height - 238) / 2 - 4 + 174;
   int weatherCol = -1;
   if (mappedInput.colTouch(weatherCol, weatherRect.x, weatherRect.width, 1, weatherRect.y,
                            weatherRect.y + weatherRect.height,
                            weatherRect.width) == MappedInputManager::RowTouch::Tap) {
     onWeatherTapped();
+    return;
+  }
+
+  if (landscape) {
+    const int books = static_cast<int>(recentBooks.size());
+    if (books > 0) {
+      const Rect r = landscapeBookRect(side.books);
+      int col = -1;
+      const auto touch = mappedInput.colTouch(col, r.x, r.width, 1, r.y, r.y + r.height, r.width);
+      if (touch == MappedInputManager::RowTouch::Tap) {
+        selectorIndex = 0;
+        haptic_feedback::touchAction();
+        activateSelection();
+      }
+      if (touch != MappedInputManager::RowTouch::None) return;
+    }
+    const int items = menuCount - books;
+    int row = -1;
+    const int step = side.rail.height / items;
+    const auto touch =
+        mappedInput.rowTouch(row, side.rail.y, step, items, side.rail.x, side.rail.x + side.rail.width, step);
+    if (touch == MappedInputManager::RowTouch::Tap) {
+      selectorIndex = books + row;
+      haptic_feedback::touchAction();
+      activateSelection();
+    }
+    if (touch != MappedInputManager::RowTouch::None) return;
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) activateSelection();
     return;
   }
 
@@ -912,10 +1026,29 @@ void HomeActivity::render(RenderLock&&) {
     const uint16_t pct = powerManager.getBatteryPercentage();
     const std::string pctStr = std::to_string(pct) + "%";
     const int battTotalW = metrics.batteryWidth + 4 + renderer.getTextWidth(SMALL_FONT_ID, pctStr.c_str());
-    GUI.drawBatteryLeft(renderer,
-                        Rect{content.x + content.width - metrics.contentSidePadding - battTotalW, metrics.topPadding,
-                             metrics.batteryWidth, metrics.batteryHeight},
-                        true);
+    // In landscape it heads the icon rail, centred on the icons and wholly past the separator.
+    const int battX = landscape ? content.x + content.width - kRailW + (kRailW - battTotalW) / 2
+                                : content.x + content.width - metrics.contentSidePadding - battTotalW;
+    GUI.drawBatteryLeft(renderer, Rect{battX, metrics.topPadding, metrics.batteryWidth, metrics.batteryHeight}, true);
+  }
+
+  if (landscape) {
+    const LandscapeHome side = landscapeHome(content);
+    drawLandscapeBook(side.books);
+    drawClockAndWeatherHero(side.clock, side.clock.y, side.clock.y + side.clock.height);
+    const std::vector<UIIcon> icons = menuIcons();
+    const std::vector<const char*> labels = menuLabels();
+    GUI.drawButtonMenu(
+        renderer, side.rail, static_cast<int>(labels.size()), selectorIndex - static_cast<int>(recentBooks.size()),
+        [&labels](int index) { return std::string(labels[index]); }, [&icons](int index) { return icons[index]; });
+    renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH
+                                                                   : HalDisplay::FAST_REFRESH);
+    firstRenderDone = true;
+    if (!recentsLoaded && !recentsLoading) {
+      recentsLoading = true;
+      loadRecentCovers(kBookH);
+    }
+    return;
   }
 
   const int coverY = homeCoverTop(content, pageHeight, metrics);
@@ -936,27 +1069,19 @@ void HomeActivity::render(RenderLock&&) {
   const Rect hero = homeHeroBounds(content, pageHeight, metrics);
   drawClockAndWeatherHero(content, hero.y, hero.y + hero.height);
 
-  // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
-
-  if (slotItem() != HomeMenuItem::NONE) {
-    menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
-    menuIcons.insert(menuIcons.begin() + 2, hasPlugins ? Plugins : Book);
-  }
+  std::vector<const char*> menuItems = menuLabels();
+  std::vector<UIIcon> icons = menuIcons();
 
   if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     // Insert Continue Reading at the top if enabled in theme
     menuItems.insert(menuItems.begin(), tr(STR_CONTINUE_READING));
-    menuIcons.insert(menuIcons.begin(), Book);
+    icons.insert(icons.begin(), Book);
   }
 
   GUI.drawButtonMenu(
       renderer, homeBottomBarRect(content, pageHeight, metrics), static_cast<int>(menuItems.size()),
       metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size(),
-      [&menuItems](int index) { return std::string(menuItems[index]); },
-      [&menuIcons](int index) { return menuIcons[index]; });
+      [&menuItems](int index) { return std::string(menuItems[index]); }, [&icons](int index) { return icons[index]; });
 
   const auto labels = mappedInput.mapLabels(recentBooks.empty() ? "" : tr(STR_RESUME), tr(STR_SELECT), tr(STR_DIR_UP),
                                             tr(STR_DIR_DOWN));
@@ -977,11 +1102,58 @@ void HomeActivity::render(RenderLock&&) {
   }
 }
 
+std::vector<const char*> HomeActivity::menuLabels() const {
+  std::vector<const char*> items = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
+                                    tr(STR_SETTINGS_TITLE)};
+  if (slotItem() != HomeMenuItem::NONE) {
+    items.insert(items.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
+  }
+  if (BoardConfig::isPicco()) items.insert(items.begin() + 2, tr(STR_ARTICLES));
+  return items;
+}
+
+std::vector<UIIcon> HomeActivity::menuIcons() const {
+  std::vector<UIIcon> icons = {Folder, Library, Transfer, Settings};
+  if (slotItem() != HomeMenuItem::NONE) icons.insert(icons.begin() + 2, hasPlugins ? Plugins : Book);
+  if (BoardConfig::isPicco()) icons.insert(icons.begin() + 2, Text);
+  return icons;
+}
+
+void HomeActivity::drawLandscapeBook(const Rect& area) {
+  if (recentBooks.empty()) {
+    const char* message = tr(STR_NO_OPEN_BOOK);
+    renderer.drawText(UI_12_FONT_ID, area.x + (area.width - renderer.getTextWidth(UI_12_FONT_ID, message)) / 2,
+                      area.y + area.height / 2 - 12, message, true);
+    return;
+  }
+  const RecentBook& book = recentBooks.front();
+  const Rect r = landscapeBookRect(area);
+  bool drawn = false;
+  if (!book.coverBmpPath.empty()) {
+    HalFile file;
+    if (Storage.openFileForRead("HOME", UITheme::getCoverThumbPath(book.coverBmpPath, kBookH), file)) {
+      Bitmap bitmap(file);
+      if (bitmap.parseHeaders() == BmpReaderError::Ok) drawn = BaseTheme::drawCoverThumbFill(renderer, bitmap, r);
+    }
+  }
+  drawn = drawn || book_card::article(renderer, r, book.path, book.title, book.author);
+  book_card::finish(renderer, r, drawn, book.title, book.author, loadBookProgress(book.path));
+  if (selectorIndex == 0) renderer.drawRect(r.x - 7, r.y - 7, r.width + 14, r.height + 14, 6, true);
+}
+
 void HomeActivity::onRecentBookSelected(const std::string& path) { activityManager.goToReader(path); }
 
 void HomeActivity::onFileBrowserOpen() { activityManager.goToFileBrowser(); }
 
-void HomeActivity::onLibraryOpen() { activityManager.goToLibrary(); }
+void HomeActivity::onLibraryOpen() {
+  if (BoardConfig::isPicco() && LibrarianAskActivity::hasServer()) {
+    activityManager.goToBooks();
+  } else {
+    activityManager.goToLibrary();
+  }
+}
+
+void HomeActivity::onArticlesOpen() { activityManager.goToArticles(); }
 
 void HomeActivity::onSettingsOpen() { activityManager.goToSettings(); }
 

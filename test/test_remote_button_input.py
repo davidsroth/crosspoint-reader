@@ -67,6 +67,7 @@ namespace BoardConfig {
   bool paperMono = false;
   bool isPaperMono() { return paperMono; }
   bool isMetalioEInk4Plus() { return false; }
+  bool isPicco() { return false; }
 }
 unsigned long clockMs = 1000;
 unsigned long millis() { return clockMs; }

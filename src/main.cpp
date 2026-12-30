@@ -174,7 +174,8 @@ constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
 constexpr uint32_t SILENT_REBOOT_TARGET_SETTINGS = 2;
 constexpr uint32_t SILENT_REBOOT_TARGET_JOIN_NETWORK = 3;
-constexpr uint32_t SILENT_REBOOT_TARGET_MAX = SILENT_REBOOT_TARGET_JOIN_NETWORK;
+constexpr uint32_t SILENT_REBOOT_TARGET_ARTICLES = 4;
+constexpr uint32_t SILENT_REBOOT_TARGET_MAX = SILENT_REBOOT_TARGET_ARTICLES;
 constexpr uint32_t SILENT_REBOOT_LIGHT_ON = 1U << 0;
 constexpr uint32_t SILENT_REBOOT_SUPPRESS_POWER = 1U << 1;
 
@@ -241,6 +242,8 @@ void silentRestart() { silentRestartTo(SILENT_REBOOT_TARGET_HOME, "home"); }
 void silentRestartToReader() { silentRestartTo(SILENT_REBOOT_TARGET_READER, "reader"); }
 
 void silentRestartToSettings() { silentRestartTo(SILENT_REBOOT_TARGET_SETTINGS, "settings"); }
+
+void silentRestartToArticles() { silentRestartTo(SILENT_REBOOT_TARGET_ARTICLES, "articles"); }
 
 void silentRestartToJoinNetwork() {
   if (deepSleepInProgress) return;
@@ -1234,6 +1237,8 @@ void setup() {
   } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_SETTINGS) {
     // Back out of the WiFi rows and the user is where they left off, not on Home.
     activityManager.goToSettings(SettingsSection::Network);
+  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_ARTICLES) {
+    activityManager.goToArticles();
   } else if (resume == BootResume::Silent) {
     // target == home (or reader with no open book): land on home — don't fall
     // through to the sleep-wake "resume reader" logic, which fires on stale
@@ -1358,9 +1363,11 @@ void loop() {
 
   // After the exclusive-storage return: it saves settings to the SD card.
   handleSlideSwitch();
-  halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity());
+  const bool turns = activityManager.isReaderActivity() || activityManager.followsRotation();
+  halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.orientation, activityManager.isReaderActivity(),
+                       activityManager.followsRotation());
   uint8_t autoOrient = 0;
-  if (activityManager.isReaderActivity() && halTiltSensor.consumeAutoRotateOrientation(autoOrient)) {
+  if (turns && halTiltSensor.consumeAutoRotateOrientation(autoOrient)) {
     // Boost back to 240 MHz immediately so chapter reflow + render runs at full speed
     // instead of at 80 MHz idle power-saving clock.
     powerManager.setPowerSaving(false);
@@ -1422,6 +1429,11 @@ void loop() {
         const bool accepted = mappedInputManager.injectRemoteClick(button);
         remoteActed |= accepted;
         logSerial.print(accepted ? "KEY_OK\n" : "KEY_ERR\n");
+      } else if (cmd == "USB") {
+        // CMD:USB: open USB Drive so the host can mount the card. Ejecting returns Home.
+        logSerial.print("USB_OK\n");
+        logSerial.flush();
+        activityManager.goToUsbDrive();
       } else if (cmd == "LIGHT" || cmd.startsWith("LIGHT ")) {
         // CMD:LIGHT percent: frontlight brightness, 0 = off. Not saved.
         long percent;
@@ -1812,8 +1824,10 @@ void loop() {
       if (epdRailsOff && !RenderLock::peek() && !gpio.isUsbConnected() && WiFi.getMode() == WIFI_MODE_NULL &&
           !bleCompanion.isActive() && !activityManager.preventAutoSleep() &&
           !halTiltSensor.isAutoRotateTransitioning() && (millis() - lastDisplayActivityMs) >= 2000) {
-        const uint32_t sleepSliceMs =
-            (activityManager.isReaderActivity() && halTiltSensor.isAutoRotateEnabled()) ? 220 : 450;
+        const uint32_t sleepSliceMs = ((activityManager.isReaderActivity() || activityManager.followsRotation()) &&
+                                       halTiltSensor.isAutoRotateEnabled())
+                                          ? 220
+                                          : 450;
         powerManager.lightSleepIdle(gpio, sleepSliceMs);
       } else
 #endif

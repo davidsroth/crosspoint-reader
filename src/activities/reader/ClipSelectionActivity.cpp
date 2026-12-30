@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
+#include <string_view>
 
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
@@ -32,9 +33,7 @@ namespace {
 constexpr int TOUCH_DRAG_MOVEMENT_PX = 4;
 constexpr unsigned long TOUCH_PAGE_ADVANCE_HOLD_MS = 1000;
 constexpr int TOUCH_PAGE_END_DWELL_SLOP_PX = 8;
-constexpr ClippingResult::Action SELECTION_ACTIONS[] = {ClippingResult::Action::Lookup, ClippingResult::Action::Clip,
-                                                        ClippingResult::Action::Bookmark,
-                                                        ClippingResult::Action::AskAi};
+constexpr int kCloseW = 34;  // the X that ends the selection; taps on words are all taken
 
 const char* cleanWordStart(const char* text) {
   if (!text) return "";
@@ -76,9 +75,14 @@ ClipSelectionActivity::ClipSelectionActivity(GfxRenderer& renderer, MappedInputM
 void ClipSelectionActivity::onEnter() {
   Activity::onEnter();
   std::string dictionaryPath;
-  lookupAvailable =
-      mode == Mode::DefinitionLookup || DictionaryRegistry::resolveBasePath(SETTINGS.dictionaryName, dictionaryPath);
-  librarianAvailable = mode != Mode::DefinitionLookup && LibrarianAskActivity::isConfigured();
+  lookupAvailable = (mode == Mode::DefinitionLookup && !askAllowed) ||
+                    DictionaryRegistry::resolveBasePath(SETTINGS.dictionaryName, dictionaryPath);
+  librarianAvailable = (mode != Mode::DefinitionLookup || askAllowed) && LibrarianAskActivity::isConfigured();
+  if (actionCount() == 0) {
+    // Ask-only selection with no dictionary, and the librarian went away: nothing could be done with the words.
+    cancel();
+    return;
+  }
   fontId = SETTINGS.getReaderFontId();
   lineHeight = renderer.getLineHeight(fontId);
   const bool extracted = extractWords();
@@ -363,6 +367,61 @@ void ClipSelectionActivity::selectIndex(const int index) {
   requestUpdate();
 }
 
+bool ClipSelectionActivity::endsSentence(const int index) const {
+  if (index + 1 >= static_cast<int>(wordCount) || words[index + 1].paragraphStart) return true;
+  std::string_view word = words[index].text ? words[index].text : "";
+  // Look past whatever closes a quotation or bracket.
+  for (bool stripped = true; stripped && !word.empty();) {
+    stripped = false;
+    for (const std::string_view closer : {"\"", "'", ")", "]", "\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB"}) {
+      if (word.size() < closer.size() || word.substr(word.size() - closer.size()) != closer) continue;
+      word.remove_suffix(closer.size());
+      stripped = true;
+    }
+  }
+  // And past what opens one, or indents a paragraph, so the abbreviations below still match.
+  for (bool stripped = true; stripped && !word.empty();) {
+    stripped = false;
+    for (const std::string_view opener :
+         {"\"", "'", "(", "[", "\xE2\x80\x9C", "\xE2\x80\x98", "\xC2\xAB", "\xE2\x80\x83"}) {
+      if (word.substr(0, opener.size()) != opener) continue;
+      word.remove_prefix(opener.size());
+      stripped = true;
+    }
+  }
+  if (word.empty()) return false;
+  if (word.back() == '!' || word.back() == '?') return true;
+  if (word.size() >= 3 && word.substr(word.size() - 3) == "\xE2\x80\xA6") return true;  // ellipsis
+  if (word.back() != '.') return false;
+  // A title or an initial is not the end: "Mr.", "J.", "U.S.", "e.g.".
+  for (const std::string_view abbreviation : {"Mr.", "Mrs.", "Ms.", "Dr.", "St.", "Prof.", "Gen.", "cf.", "vs."}) {
+    if (word == abbreviation) return false;
+  }
+  return !(word.size() == 2 || (word.size() >= 4 && word[word.size() - 3] == '.'));
+}
+
+void ClipSelectionActivity::stepSentence(const int direction) {
+  const int last = static_cast<int>(wordCount) - 1;
+  int next = selected;
+  // Growing away from the first word lands on a sentence's far edge; coming back stops at that word.
+  if (direction > 0 && selected >= rangeStart) {
+    while (next < last && !endsSentence(++next)) {
+    }
+  } else if (direction < 0 && selected <= rangeStart) {
+    while (next > 0 && !startsSentence(--next)) {
+    }
+  } else if (direction > 0) {
+    while (++next < rangeStart && !startsSentence(next)) {
+    }
+  } else {
+    while (--next > rangeStart && !endsSentence(next)) {
+    }
+  }
+  if (next == selected) return;
+  haptic_feedback::touchAction();
+  selectIndex(next);
+}
+
 void ClipSelectionActivity::moveToPage(const int pageOffset) {
   if (pageOffset < 0 || pageOffset >= static_cast<int>(pageCount()) || pageOffset == currentPageOffset) return;
   for (int i = 0; i < static_cast<int>(wordCount); ++i) {
@@ -453,6 +512,8 @@ void ClipSelectionActivity::confirmSelection(const ClippingResult::Action action
     result.startOffset = std::min(result.startOffset, words[i].startOffset);
     result.endOffset = std::max(result.endOffset, words[i].endOffset);
   }
+  // The Ask sheet opens over this frame. Every caller holds the RenderLock.
+  if (action == ClippingResult::Action::AskAi) paintPageWithSelection(true);
   setResult(std::move(result));
   finish();
 }
@@ -502,6 +563,20 @@ void ClipSelectionActivity::loop() {
   RenderLock lock;
   if (actionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
 
+  // On a touch board words are picked by tapping, so the page buttons are free: with a selection they grow it a
+  // sentence at a time, across pages as it goes; without one they turn the page.
+  const int step = mappedInput.wasPressed(MappedInputManager::Button::PageForward) ? 1
+                   : mappedInput.wasPressed(MappedInputManager::Button::PageBack)  ? -1
+                                                                                   : 0;
+  if (step != 0) {
+    if (rangeStart >= 0) {
+      stepSentence(step);
+    } else {
+      moveToPage(static_cast<int>(currentPageOffset) + step);
+    }
+    return;
+  }
+
   int touchX = 0;
   int touchY = 0;
   if (ignoreInitialTouch) {
@@ -516,9 +591,15 @@ void ClipSelectionActivity::loop() {
 
   if (!touchDragSelecting && mappedInput.wasScreenTapped(touchX, touchY)) {
     if (rangeStart >= 0) {
+      std::array<ClippingResult::Action, 4> choices;
+      const int count = actions(choices);
       const int action = actionAt(touchX, touchY);
+      if (action == count) {
+        cancel();
+        return;
+      }
       if (action >= 0) {
-        confirmSelection(SELECTION_ACTIONS[firstAction() + action]);
+        confirmSelection(choices[action]);
         return;
       }
       const int first = std::min(rangeStart, selected);
@@ -730,9 +811,36 @@ int ClipSelectionActivity::selectionBottom() const {
   return bottom;
 }
 
+int ClipSelectionActivity::actions(std::array<ClippingResult::Action, 4>& out) const {
+  int count = 0;
+  if (lookupAvailable) out[count++] = ClippingResult::Action::Lookup;
+  if (mode != Mode::DefinitionLookup) {
+    out[count++] = ClippingResult::Action::Clip;
+    out[count++] = ClippingResult::Action::Bookmark;
+  }
+  if (librarianAvailable) out[count++] = ClippingResult::Action::AskAi;
+  return count;
+}
+
+// Four labelled keys and the close key fit "Bookmark" on one line only with thin gaps.
+int ClipSelectionActivity::barGap() const {
+  return actionCount() > 3 ? 2 : UITheme::getInstance().getMetrics().menuSpacing;
+}
+
+// The close key takes the right end of the bar; the labelled keys share the rest.
+Rect ClipSelectionActivity::closeRect() const {
+  const Rect bar = actionRect();
+  const int padding = barGap();
+  return Rect{bar.x + bar.width - padding - kCloseW, bar.y + padding, kCloseW, bar.height - padding * 2};
+}
+
+// An index into actions(), actionCount() for the close key, or -1.
 int ClipSelectionActivity::actionAt(const int x, const int y) const {
-  return selectionGeometry::actionAt(actionRect(), UITheme::getInstance().getMetrics().menuSpacing, x, y,
-                                     actionCount());
+  const int padding = barGap();
+  if (selectionGeometry::contains(closeRect(), x, y)) return actionCount();
+  Rect labelled = actionRect();
+  labelled.width -= kCloseW + padding;
+  return selectionGeometry::actionAt(labelled, padding, x, y, actionCount());
 }
 
 Rect ClipSelectionActivity::actionRect() const {
@@ -750,10 +858,11 @@ Rect ClipSelectionActivity::actionRect() const {
   const int labelWidth =
       std::max({renderer.getTextWidth(font, tr(STR_LOOKUP)), renderer.getTextWidth(font, tr(STR_CLIP)),
                 renderer.getTextWidth(font, tr(STR_BOOKMARK_OPTION)), renderer.getTextWidth(font, "Ask AI")});
-  const int padding = metrics.menuSpacing;
+  const int padding = barGap();
   const int count = actionCount();
-  const int width = std::min(safe.width, count * (labelWidth + padding * 2) + padding * (count + 1));
-  const int lines = labelWidth > (width - padding * (count + 1)) / count ? 2 : 1;
+  const int closeW = kCloseW + padding;
+  const int width = std::min(safe.width, count * (labelWidth + padding * 2) + padding * (count + 1) + closeW);
+  const int lines = labelWidth > (width - closeW - padding * (count + 1)) / count ? 2 : 1;
   const int height = std::max(46, renderer.getLineHeight(font) * lines + padding * 2 + 8);
   int first = std::min(rangeStart, selected);
   const int last = std::max(rangeStart, selected);
@@ -862,7 +971,7 @@ bool ClipSelectionActivity::renderIncremental() {
   return true;
 }
 
-void ClipSelectionActivity::drawSelection() const {
+void ClipSelectionActivity::drawSelection(const bool highlightOnly) const {
   const int offset = textOffset();
   const int offsetX = textXOffset();
   const int first = rangeStart < 0 ? selected : std::min(rangeStart, selected);
@@ -876,16 +985,47 @@ void ClipSelectionActivity::drawSelection() const {
                             GfxRenderer::DitherMode::PreserveInk);
     previous = &word;
   }
+  if (highlightOnly) return;
   if (rangeStart >= 0 && mappedInput.hasTouch()) {
     if (words[first].pageOffset == currentPageOffset)
       GUI.drawSelectionHandle(renderer, handleRect(first, true), !words[first].isRtl);
     if (words[last].pageOffset == currentPageOffset)
       GUI.drawSelectionHandle(renderer, handleRect(last, false), words[last].isRtl);
-    if (!touchDragSelecting) GUI.drawSelectionActions(renderer, actionRect(), actionCount(), firstAction());
+    if (!touchDragSelecting) {
+      std::array<ClippingResult::Action, 4> choices;
+      std::array<const char*, 4> labels{};
+      const int count = actions(choices);
+      for (int i = 0; i < count; ++i) {
+        labels[i] = choices[i] == ClippingResult::Action::Lookup     ? tr(STR_LOOKUP)
+                    : choices[i] == ClippingResult::Action::Clip     ? tr(STR_CLIP)
+                    : choices[i] == ClippingResult::Action::Bookmark ? tr(STR_BOOKMARK_OPTION)
+                                                                     : "Ask AI";
+      }
+      Rect labelled = actionRect();
+      labelled.width -= kCloseW + barGap();
+      GUI.drawSelectionActions(renderer, labelled, labels.data(), count, barGap());
+      BaseTheme::drawSelectionClose(renderer, closeRect());
+    }
   } else {
     const WordBox& cursor = words[selected];
     renderer.drawRect(cursor.x + offsetX, cursor.y + offset, cursor.width, cursor.height, true);
   }
+}
+
+void ClipSelectionActivity::paintPageWithSelection(const bool highlightOnly) const {
+  const int offset = textOffset();
+  const int offsetX = textXOffset();
+  renderer.clearScreen();
+  const auto clip = renderer.getClipRect();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  renderer.setClipRect(safe.x, safe.y, safe.width, safe.height);
+  auto* fcm = renderer.getFontCacheManager();
+  auto scope = fcm->createPrewarmScope();
+  pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
+  scope.endScanAndPrewarm();
+  EpubReaderUtils::renderPage(renderer, pageAt(currentPageOffset), fontId, marginLeft + offsetX, marginTop + offset);
+  if (wordCount != 0) drawSelection(highlightOnly);
+  renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
 }
 
 void ClipSelectionActivity::render(RenderLock&&) {
@@ -900,17 +1040,7 @@ void ClipSelectionActivity::render(RenderLock&&) {
 
   const int offset = textOffset();
   const int offsetX = textXOffset();
-  renderer.clearScreen();
-  const auto clip = renderer.getClipRect();
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  renderer.setClipRect(safe.x, safe.y, safe.width, safe.height);
-  auto* fcm = renderer.getFontCacheManager();
-  auto scope = fcm->createPrewarmScope();
-  pageAt(currentPageOffset).render(renderer, fontId, marginLeft + offsetX, marginTop + offset);
-  scope.endScanAndPrewarm();
-  EpubReaderUtils::renderPage(renderer, pageAt(currentPageOffset), fontId, marginLeft + offsetX, marginTop + offset);
-  if (wordCount != 0) drawSelection();
-  renderer.setClipRect(clip[0], clip[1], clip[2], clip[3]);
+  paintPageWithSelection(false);
 
   const auto labels = mappedInput.mapLabels(
       tr(STR_BACK), rangeStart < 0 ? tr(STR_SELECT) : (isLookup() ? tr(STR_LOOKUP) : tr(STR_DONE)), tr(STR_DIR_LEFT),

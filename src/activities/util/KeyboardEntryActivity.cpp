@@ -4,6 +4,9 @@
 #include <BoardConfig.h>
 #include <HalGPIO.h>
 #include <I18n.h>
+#ifndef SIMULATOR
+#include <WiFi.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -11,6 +14,7 @@
 #include "HapticFeedback.h"
 #include "KeyboardLayoutSet.h"
 #include "MappedInputManager.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/BleCompanion.h"
@@ -24,6 +28,18 @@ constexpr int KEYBOARD_MIN_GAP = 3;
 constexpr int KEYBOARD_PANEL_PADDING = 2;
 constexpr int BUTTON_KEY_HEIGHT = 42;
 constexpr int BUTTON_KEYBOARD_HINT_GAP = 4;
+constexpr uint32_t DICTATION_ACK_TIMEOUT_MS = 10000;            // an app without dictation never answers
+constexpr uint32_t DICTATION_START_TIMEOUT_MS = 60000;          // permission prompts
+constexpr uint32_t DICTATION_NOTIFICATION_TIMEOUT_MS = 300000;  // time to find and tap it
+constexpr uint32_t DICTATION_LISTEN_TIMEOUT_MS = 120000;
+constexpr uint32_t DICTATION_FINISH_TIMEOUT_MS = 30000;
+constexpr uint32_t NOTICE_MS = 4000;
+
+// Height the voice key takes above the keyboard, its gap included.
+int voiceRowHeight(const int pageHeight, const bool offered) {
+  if (!offered) return 0;
+  return (pageHeight <= 520 ? separate_key::kLandscapeHeight : separate_key::kHeight) + separate_key::kGap;
+}
 
 int keyboardGap(const ThemeMetrics& metrics) { return std::max(metrics.keyboardKeySpacing, KEYBOARD_MIN_GAP); }
 
@@ -37,20 +53,22 @@ int keyboardInputStartY(const ThemeMetrics& metrics, const int pageHeight) {
          metrics.keyboardVerticalOffset;
 }
 
-int effectiveKeyboardKeyHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch) {
+int effectiveKeyboardKeyHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch,
+                               const int reserved) {
   if (!hasTouch) return BUTTON_KEY_HEIGHT;
   const int inputTop = keyboardInputStartY(metrics, pageHeight);
   // Reserve generous room above the keyboard for at least 3 visible lines of text + underline.
   const int minTextArea = (pageHeight <= 520) ? 108 : 168;
   const int bottomPad = 6;
-  const int maxKeysTotal = std::max(rows * 38, pageHeight - inputTop - minTextArea - bottomPad);
+  const int maxKeysTotal = std::max(rows * 38, pageHeight - inputTop - minTextArea - bottomPad - reserved);
   const int overhead = (rows > 1 ? (rows - 1) * keyboardGap(metrics) : 0) + KEYBOARD_PANEL_PADDING * 2;
   const int maxPerRow = (maxKeysTotal - overhead) / std::max(1, rows);
   return std::clamp(maxPerRow, 38, metrics.keyboardKeyHeight);
 }
 
-int keyboardKeysHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch) {
-  const int keyHeight = effectiveKeyboardKeyHeight(metrics, rows, pageHeight, hasTouch);
+int keyboardKeysHeight(const ThemeMetrics& metrics, const int rows, const int pageHeight, const bool hasTouch,
+                       const int reserved) {
+  const int keyHeight = effectiveKeyboardKeyHeight(metrics, rows, pageHeight, hasTouch, reserved);
   return rows * keyHeight + (rows > 1 ? (rows - 1) * keyboardGap(metrics) : 0) + KEYBOARD_PANEL_PADDING * 2;
 }
 
@@ -188,8 +206,12 @@ void KeyboardEntryActivity::onEnter() {
   touchRouter.overrideHoldMs = 900;
 #endif
   interactionsReady = false;
-  // Text the phone sent before this keyboard opened is not meant for it.
-  bleCompanion.clearKeyboardEvents();
+  dictation = Dictation::Off;
+  notice.clear();
+  keySelected = false;
+  buttonCursor = false;
+  startVoicePending = askByVoice;
+  bleCompanion.setKeyboardOpen(true);
   bleCompanion.wake();
   requestUpdate();
 }
@@ -200,6 +222,15 @@ bool KeyboardEntryActivity::takePhoneText() {
   for (char& c : event.text) {
     if (c == '\n' || c == '\r' || c == '\t') c = ' ';
   }
+  if (!event.id.empty()) {
+    // Only the answer to the dictation that is running now.
+    if (dictation == Dictation::Off || event.id != dictationId) return false;
+    insertDictation(std::move(event.text));
+    return true;
+  }
+  // Typed on the phone instead.
+  askByVoice = false;
+  if (dictation != Dictation::Off) cancelDictation();
   const size_t limit = maxLength != 0 ? maxLength : 2048;
   if (event.text.size() > limit) {
     size_t end = limit;
@@ -222,7 +253,254 @@ bool KeyboardEntryActivity::takePhoneText() {
   return true;
 }
 
-void KeyboardEntryActivity::onExit() { Activity::onExit(); }
+// Inserted at the cursor and left for the user to edit: never submitted.
+void KeyboardEntryActivity::insertDictation(std::string spoken) {
+  const size_t first = spoken.find_first_not_of(' ');
+  if (first == std::string::npos) {
+    askByVoice = false;
+    return endDictation(nullptr);
+  }
+  spoken = spoken.substr(first, spoken.find_last_not_of(' ') - first + 1);
+  bool full = false;
+  {
+    RenderLock lock;
+    cursorPos = std::min(cursorPos, text.length());
+    if (cursorPos > 0 && text[cursorPos - 1] != ' ') spoken.insert(0, 1, ' ');
+    if (cursorPos < text.length() && text[cursorPos] != ' ') spoken += ' ';
+    const size_t limit = maxLength != 0 ? maxLength : 2048;
+    const size_t room = limit > text.length() ? limit - text.length() : 0;
+    if (spoken.size() > room) {
+      size_t end = room;
+      while (end > 0 && (static_cast<uint8_t>(spoken[end]) & 0xC0) == 0x80) --end;
+      spoken.resize(end);
+      full = true;
+    }
+    text.insert(cursorPos, spoken);
+    cursorPos += spoken.size();
+    cursorMode = false;
+    togglePos = false;
+    hintVisible = false;
+  }
+  endDictation(full ? tr(STR_KB_VOICE_FULL) : nullptr);
+  if (askByVoice && !full) onComplete(text);
+}
+
+bool KeyboardEntryActivity::offersDictation() const {
+#ifdef SIMULATOR
+  // No companion here; shown so the layout can be judged.
+  return dictationAllowed && inputType == InputType::Text;
+#else
+  return BleCompanion::isSupported() && dictationAllowed && inputType == InputType::Text;
+#endif
+}
+
+Rect KeyboardEntryActivity::voiceKeyRect() const {
+  const Rect content = UITheme::getContentArea(renderer);
+  const int height = voiceRowHeight(renderer.getScreenHeight(), true) - separate_key::kGap;
+  return Rect{content.x + separate_key::kMargin, keyboardRect().y - separate_key::kGap - height,
+              content.width - 2 * separate_key::kMargin, height};
+}
+
+void KeyboardEntryActivity::showNotice(const char* message) {
+  {
+    RenderLock lock;
+    notice = message;
+    noticeUntilMs = millis() + NOTICE_MS;
+  }
+  requestUpdate();
+}
+
+void KeyboardEntryActivity::startDictation() {
+  if (!bleCompanion.isConnected()) {
+#ifndef SIMULATOR
+    // A pre-warming Wi-Fi join holds the radio the phone link needs.
+    if (speculativeWifi && WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+#endif
+    bleCompanion.wake();
+    bool wifiHoldsRadio = false;
+#ifndef SIMULATOR
+    // The link cannot start while Wi-Fi this screen does not own is on.
+    wifiHoldsRadio = !bleCompanion.isActive() && WiFi.getMode() != WIFI_MODE_NULL;
+#endif
+    askByVoice = false;  // whatever is typed instead is the user's to submit
+    showNotice(wifiHoldsRadio ? tr(STR_KB_VOICE_WIFI) : tr(STR_KB_VOICE_OPEN_APP));
+    return;
+  }
+  dictationId = bleCompanion.nextRequestId('d');
+  bleCompanion.clearAskEvents();
+  {
+    RenderLock lock;
+    dictation = Dictation::Starting;
+    dictationAcknowledged = false;
+    dictationEventMs = millis();
+    notice.clear();
+    keySelected = false;
+    cursorMode = false;
+    togglePos = false;
+    hintVisible = false;
+  }
+  touchRouter.reset();
+  confirmHeld = upHeld = downHeld = rightHeld = false;
+  requestUpdate(true);  // paint before the send below blocks
+  if (!bleCompanion.sendDictateStart(dictationId)) endDictation(tr(STR_KB_VOICE_UNREACHABLE));
+}
+
+void KeyboardEntryActivity::finishDictation() {
+  if (dictation != Dictation::Listening) return;
+  {
+    RenderLock lock;
+    dictation = Dictation::Finishing;
+    dictationEventMs = millis();
+    keySelected = false;
+  }
+  requestUpdate();
+  bleCompanion.sendVoiceStop(dictationId);
+}
+
+void KeyboardEntryActivity::cancelDictation() {
+  bleCompanion.sendVoiceCancel(dictationId);
+  endDictation(nullptr);
+  if (askByVoice) onCancel();
+}
+
+void KeyboardEntryActivity::endDictation(const char* why) {
+  if (why) askByVoice = false;  // dictation failed
+  {
+    RenderLock lock;
+    dictation = Dictation::Off;
+    dictationId.clear();
+    heard.clear();
+    heardDirty = false;
+    keySelected = false;
+  }
+  touchRouter.reset();
+  if (why) {
+    showNotice(why);
+  } else {
+    requestUpdate();
+  }
+}
+
+void KeyboardEntryActivity::loopDictation() {
+  BleAskEvent event;
+  while (bleCompanion.popAskEvent(event)) {
+    if (event.id != dictationId) continue;
+    if (event.type == BleAskEvent::Type::Error) {
+      endDictation(event.text.empty() ? tr(STR_KB_VOICE_UNREACHABLE) : event.text.c_str());
+      return;
+    }
+    Dictation next = dictation;
+    if (event.type == BleAskEvent::Type::VoiceStatus) {
+      if (event.text == "idle") {  // cancelled on the phone
+        askByVoice = false;
+        return endDictation(nullptr);
+      }
+      if (event.text == "waiting") next = Dictation::Waiting;
+      if (event.text == "listening") next = Dictation::Listening;
+      if (event.text == "transcribing") next = Dictation::Finishing;
+    } else if (event.type == BleAskEvent::Type::VoiceTranscript) {
+      next = event.isFinal ? Dictation::Finishing : Dictation::Listening;
+      if (event.text != heard) {
+        RenderLock lock;
+        heard = event.text;
+        heardDirty = true;
+      }
+    } else {
+      continue;
+    }
+    dictationAcknowledged = true;
+    dictationEventMs = millis();
+    // "done" was tapped: interim messages still in flight must not reopen the mic.
+    if (dictation == Dictation::Finishing || next == dictation) continue;
+    {
+      RenderLock lock;
+      dictation = next;
+      keySelected = next == Dictation::Listening;
+    }
+    requestUpdate();
+  }
+
+  // Paced for e-ink: the words arrive several times a second.
+  if (heardDirty && millis() - heardPaintedMs >= 900) {
+    heardDirty = false;
+    heardPaintedMs = millis();
+    requestUpdate();
+  }
+
+  const bool splitKeys = dictation == Dictation::Listening;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) return cancelDictation();
+  int tx = 0;
+  int ty = 0;
+  if (mappedInput.wasScreenTapped(tx, ty)) {
+    const Rect keys = voiceKeyRect();
+    if (ty >= keys.y && ty < keys.y + keys.height && tx >= keys.x && tx < keys.x + keys.width) {
+      haptic_feedback::touchAction();
+      if (splitKeys && tx >= keys.x + keys.width / 2) return finishDictation();
+      return cancelDictation();
+    }
+  }
+  if (splitKeys && (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                    mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                    mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+                    mappedInput.wasReleased(MappedInputManager::Button::Right))) {
+    buttonCursor = true;
+    keySelected = !keySelected;
+    requestUpdate();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (splitKeys && keySelected) return finishDictation();
+    return cancelDictation();
+  }
+
+  if (!bleCompanion.isConnected()) return endDictation(tr(STR_KB_VOICE_DISCONNECTED));
+  uint32_t timeoutMs = dictationAcknowledged ? DICTATION_START_TIMEOUT_MS : DICTATION_ACK_TIMEOUT_MS;
+  if (dictation == Dictation::Waiting) timeoutMs = DICTATION_NOTIFICATION_TIMEOUT_MS;
+  if (dictation == Dictation::Listening) timeoutMs = DICTATION_LISTEN_TIMEOUT_MS;
+  if (dictation == Dictation::Finishing) timeoutMs = DICTATION_FINISH_TIMEOUT_MS;
+  if (millis() - dictationEventMs >= timeoutMs) {
+    const bool silent = !dictationAcknowledged;
+    bleCompanion.sendVoiceCancel(dictationId);
+    endDictation(silent ? tr(STR_KB_VOICE_NO_REPLY) : tr(STR_KB_VOICE_UNREACHABLE));
+  }
+}
+
+// The voice key sits above the keyboard: before the first key in the walk, after the last.
+void KeyboardEntryActivity::moveByButtons(const int delta) {
+  const bool grid = BoardConfig::hasHorizontalKeys();
+  const fui::KeyboardLayout& layout = currentLayout();
+  buttonCursor = true;
+  if (offersDictation() && layout.rowCount > 0) {
+    const int lastRow = layout.rowCount - 1;
+    if (keySelected) {
+      keySelected = false;
+      selRow = delta > 0 ? 0 : lastRow;
+      if (!grid) selCol = delta > 0 ? 0 : layout.rows[lastRow].count - 1;
+      clampSelection();
+      return;
+    }
+    const bool leavesTop = delta < 0 && selRow == 0 && (grid || selCol == 0);
+    const bool leavesBottom = delta > 0 && selRow == lastRow && (grid || selCol == layout.rows[lastRow].count - 1);
+    if (leavesTop || leavesBottom) {
+      keySelected = true;
+      return;
+    }
+  }
+  grid ? moveSelectionRow(delta) : moveSelectionLinear(delta);
+}
+
+void KeyboardEntryActivity::onExit() {
+  // No RenderLock here: onExit() already runs with it held.
+  if (dictation != Dictation::Off) {
+    bleCompanion.sendVoiceCancel(dictationId);
+    dictation = Dictation::Off;
+  }
+  bleCompanion.setKeyboardOpen(false);
+  Activity::onExit();
+}
 
 const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
   if (symbols) return fui::builtinKeyboardLayout(layoutId, shifted, true);
@@ -335,6 +613,7 @@ size_t KeyboardEntryActivity::utf8Next(const std::string& s, size_t pos) {
 }
 
 void KeyboardEntryActivity::insertUtf8(const char* out) {
+  askByVoice = false;  // edited by hand: never discard or submit it for the user
   if (!out || !*out) return;
   const size_t n = strlen(out);
   if (maxLength != 0 && text.length() + n > maxLength) return;
@@ -344,6 +623,7 @@ void KeyboardEntryActivity::insertUtf8(const char* out) {
 }
 
 bool KeyboardEntryActivity::backspaceUtf8() {
+  askByVoice = false;  // edited by hand: never discard or submit it for the user
   if (text.empty() || cursorPos == 0) return false;
   const size_t prev = utf8Prev(text, cursorPos);
   text.erase(prev, cursorPos - prev);
@@ -399,6 +679,7 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
       return false;
     case fui::QWERTY_KEY_BACKSPACE:
       if (longPress) {
+        askByVoice = false;
         text.clear();
         cursorPos = 0;
         return true;
@@ -432,6 +713,7 @@ bool KeyboardEntryActivity::clearAllOrAltOnSelected() {
   const fui::KeyboardKey* key = selectedKey();
   if (!key) return false;
   if (key->value == fui::QWERTY_KEY_BACKSPACE) {
+    askByVoice = false;
     text.clear();
     cursorPos = 0;
     return true;
@@ -599,7 +881,8 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
   const int pageHeight = renderer.getScreenHeight();
   const int rows = currentLayout().rowCount;
   const bool hasTouch = mappedInput.hasTouch();
-  const int height = keyboardKeysHeight(metrics, rows, pageHeight, hasTouch);
+  const int height =
+      keyboardKeysHeight(metrics, rows, pageHeight, hasTouch, voiceRowHeight(pageHeight, offersDictation()));
   // Touch screens do not render bottom button hints; anchor the keyboard flush
   // to the bottom edge (6 px margin) so it never encroaches on the text box.
   const int y = hasTouch ? (pageHeight - height - 6)
@@ -609,6 +892,11 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
 }
 
 void KeyboardEntryActivity::loop() {
+  if (startVoicePending) {
+    startVoicePending = false;
+    startDictation();
+    return;
+  }
   if (takePhoneText()) return;
 
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
@@ -621,6 +909,28 @@ void KeyboardEntryActivity::loop() {
 #endif
   int tx = 0;
   int ty = 0;
+
+  if (dictation != Dictation::Off) return loopDictation();
+  if (!notice.empty() && static_cast<int32_t>(millis() - noticeUntilMs) >= 0) {
+    {
+      RenderLock lock;
+      notice.clear();
+    }
+    requestUpdate();
+  }
+  if (offersDictation() && mappedInput.wasScreenTapped(tx, ty)) {
+    const Rect key = voiceKeyRect();
+    if (ty >= key.y && ty < key.y + key.height && tx >= key.x && tx < key.x + key.width) {
+      haptic_feedback::touchAction();
+      buttonCursor = false;
+      startDictation();
+      return;
+    }
+    if (buttonCursor) {
+      buttonCursor = keySelected = false;
+      requestUpdate();
+    }
+  }
 
   size_t touchedCursorPos = 0;
   if (mappedInput.wasScreenTapped(tx, ty) && cursorPositionFromPoint(tx, ty, touchedCursorPos)) {
@@ -696,7 +1006,7 @@ void KeyboardEntryActivity::loop() {
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
     if (upHeld && !upLongHandled && !cursorMode) {
-      BoardConfig::hasHorizontalKeys() ? moveSelectionRow(-1) : moveSelectionLinear(-1);
+      moveByButtons(-1);
       requestUpdate();
     }
     upHeld = false;
@@ -719,7 +1029,7 @@ void KeyboardEntryActivity::loop() {
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
     if (downHeld && !downLongHandled && !cursorMode) {
-      BoardConfig::hasHorizontalKeys() ? moveSelectionRow(1) : moveSelectionLinear(1);
+      moveByButtons(1);
       requestUpdate();
     }
     downHeld = false;
@@ -727,7 +1037,8 @@ void KeyboardEntryActivity::loop() {
   }
 
   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left}, [this] {
-    if (cursorMode) return;
+    if (cursorMode || keySelected) return;
+    buttonCursor = true;
     moveSelectionCol(-1);
     requestUpdate();
   });
@@ -754,7 +1065,8 @@ void KeyboardEntryActivity::loop() {
   }
 
   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Right}, [this] {
-    if (cursorMode) return;
+    if (cursorMode || keySelected) return;
+    buttonCursor = true;
     moveSelectionCol(1);
     requestUpdate();
   });
@@ -788,7 +1100,7 @@ void KeyboardEntryActivity::loop() {
     confirmLongHandled = false;
   }
 
-  const fui::KeyboardKey* selKey = selectedKey();
+  const fui::KeyboardKey* selKey = keySelected ? nullptr : selectedKey();
   const bool selectedDel = selKey && selKey->value == fui::QWERTY_KEY_BACKSPACE;
 
   if (confirmHeld && !confirmLongHandled && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
@@ -798,8 +1110,8 @@ void KeyboardEntryActivity::loop() {
     requestUpdate();
   }
 
-  if (confirmHeld && !confirmLongHandled && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
+  if (confirmHeld && !confirmLongHandled && !keySelected &&
+      mappedInput.isPressed(MappedInputManager::Button::Confirm) && mappedInput.getHeldTime() > LONG_PRESS_MS) {
     if (!selectedDel && clearAllOrAltOnSelected()) {
       requestUpdate();
       confirmLongHandled = true;
@@ -807,7 +1119,11 @@ void KeyboardEntryActivity::loop() {
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (confirmHeld && !confirmLongHandled && !cursorMode) {
+    if (confirmHeld && !confirmLongHandled && !cursorMode && keySelected) {
+      confirmHeld = false;
+      startDictation();
+      return;
+    } else if (confirmHeld && !confirmLongHandled && !cursorMode) {
       if (selKey && activateValue(selKey->value, false)) {
         requestUpdate();
       }
@@ -843,7 +1159,11 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   const int inputStartY = keyboardInputStartY(metrics, renderer.getScreenHeight());
   // Reserve space above the keyboard so long multi-line input scrolls cleanly
   // instead of ever drawing behind the keyboard panel.
-  const int maxInputBottom = kbRect.y - metrics.verticalSpacing - 8;
+  // Everything below the field: the voice key, then the keyboard. A notice sits on the key.
+  const bool voiceKey = offersDictation();
+  const int controlsTop = voiceKey ? voiceKeyRect().y : kbRect.y;
+  const int noticeHeight = notice.empty() ? 0 : renderer.getLineHeight(UI_10_FONT_ID) + separate_key::kGap;
+  const int maxInputBottom = controlsTop - noticeHeight - metrics.verticalSpacing - 8;
   const int maxVisibleLines = std::max(1, (maxInputBottom - inputStartY) / std::max(1, lineHeight));
   int inputHeight = 0;
 
@@ -1036,7 +1356,8 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   }
 
   const int keysHeight =
-      keyboardKeysHeight(metrics, currentLayout().rowCount, renderer.getScreenHeight(), mappedInput.hasTouch());
+      keyboardKeysHeight(metrics, currentLayout().rowCount, renderer.getScreenHeight(), mappedInput.hasTouch(),
+                         voiceRowHeight(renderer.getScreenHeight(), offersDictation()));
   const fui::Rect keysRect{kbRect.x, static_cast<int16_t>(kbRect.y + (kbRect.height - keysHeight) / 2), kbRect.width,
                            static_cast<int16_t>(keysHeight)};
 
@@ -1050,8 +1371,9 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   // Reserve cursor instructions even for an empty field; passwords need a second row.
   const int tipsTop = underlineBottom + (cursorMode ? (isPassword ? 2 : 1) * tipsLh : 0);
 
-  if (kbRect.y - tipsTop >= tipsHeight) {
-    int y = tipsTop + (kbRect.y - tipsTop - tipsHeight) / 2;
+  const int tipsBottom = controlsTop - noticeHeight;
+  if (dictation == Dictation::Off && tipsBottom - tipsTop >= tipsHeight) {
+    int y = tipsTop + (tipsBottom - tipsTop - tipsHeight) / 2;
     drawTip(tr(STR_KB_TIPS), y);
     y += tipsLh;
     if (!cursorMode) {
@@ -1091,6 +1413,19 @@ void KeyboardEntryActivity::render(RenderLock&&) {
     }
   }
 
+  if (!notice.empty()) {
+    renderer.drawCenteredText(UI_10_FONT_ID, controlsTop - noticeHeight, notice.c_str(), true);
+  }
+  if (voiceKey) renderVoiceKeys(voiceKeyRect());
+  if (dictation != Dictation::Off) {
+    // The status takes the keyboard's place; typing is off until dictation ends.
+    renderDictationStatus(kbRect.y);
+    const auto hints = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), "", "");
+    GUI.drawButtonHints(renderer, hints.btn1, hints.btn2, hints.btn3, hints.btn4);
+    renderer.displayBuffer();
+    return;
+  }
+
   // The FreeInkUI keyboard draws the keys and registers their hit rects into
   // `interactions`; loop() (the main task) routes touch snapshots against
   // that table via TouchHoldRouter, which reads the published generation
@@ -1115,7 +1450,9 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   props.modeLabel =
       (symbols || (inputType == InputType::Url && urlPanel)) ? tr(STR_KEY_MODE_ABC) : tr(STR_KEY_MODE_SYMBOLS);
   props.inputMask = static_cast<uint16_t>(fui::InputTouch | fui::InputLongPress);
-  props.selectedIndex = (cursorMode || mappedInput.hasTouch()) ? -1 : static_cast<int16_t>(selectedLogicalIndex());
+  const bool showKeyCursor = !mappedInput.hasTouch() || (voiceKey && buttonCursor);
+  props.selectedIndex =
+      (cursorMode || keySelected || !showKeyCursor) ? -1 : static_cast<int16_t>(selectedLogicalIndex());
   // The 12-column Arabic rows need the smaller font for wide isolated letters.
   props.labelText.font = layoutId == fui::KeyboardLayoutId::ArabicAr && !symbols ? fui::GfxRendererTarget::FONT_SMALL
                                                                                  : fui::GfxRendererTarget::FONT_BODY;
@@ -1146,6 +1483,51 @@ void KeyboardEntryActivity::render(RenderLock&&) {
 #else
   renderer.displayBuffer();
 #endif
+}
+
+void KeyboardEntryActivity::renderVoiceKeys(const Rect& keys) {
+  const auto key = [this](const Rect& r, const char* label, const KeyMark mark, const bool selected) {
+    separate_key::drawOutline(renderer, r, selected);
+    separate_key::drawMark(renderer, r, mark);
+    separate_key::drawLabel(renderer, r, label);
+  };
+  const bool cursor = buttonCursor || !mappedInput.hasTouch();
+  if (dictation == Dictation::Off) {
+    separate_key::drawOutline(renderer, keys, cursor && keySelected);
+    separate_key::drawMicrophone(renderer, keys);
+    return;
+  }
+  if (dictation != Dictation::Listening) {
+    key(keys, tr(STR_CANCEL), KeyMark::Bar, cursor);
+    return;
+  }
+  const int half = (keys.width - separate_key::kGap) / 2;
+  key(Rect{keys.x, keys.y, half, keys.height}, tr(STR_CANCEL), KeyMark::Bar, cursor && !keySelected);
+  key(Rect{keys.x + keys.width - half, keys.y, half, keys.height}, tr(STR_DONE), KeyMark::Square,
+      cursor && keySelected);
+}
+
+void KeyboardEntryActivity::renderDictationStatus(const int top) {
+  const char* title = tr(STR_KB_VOICE_STARTING);
+  if (dictation == Dictation::Waiting) title = tr(STR_KB_VOICE_TAP_NOTIFICATION);
+  if (dictation == Dictation::Listening) title = tr(STR_KB_VOICE_LISTENING);
+  if (dictation == Dictation::Finishing) title = tr(STR_KB_VOICE_TRANSCRIBING);
+  int y = top + 48;
+  renderer.drawCenteredText(UI_12_FONT_ID, y, title, true, EpdFontFamily::BOLD);
+  y += renderer.getLineHeight(UI_12_FONT_ID) + separate_key::kGap;
+  if (dictation == Dictation::Listening && heard.empty()) {
+    renderer.drawCenteredText(UI_10_FONT_ID, y, tr(STR_KB_VOICE_TAP_DONE), true);
+  }
+  if (heard.empty()) return;
+  // The latest words, so it is plain the phone is hearing you.
+  constexpr size_t kShownLines = 6;
+  y += 16;
+  const auto lines =
+      renderer.wrappedText(UI_12_FONT_ID, heard.c_str(), renderer.getScreenWidth() - 2 * separate_key::kMargin, 64);
+  for (size_t i = lines.size() > kShownLines ? lines.size() - kShownLines : 0; i < lines.size(); ++i) {
+    renderer.drawCenteredText(UI_12_FONT_ID, y, lines[i].c_str(), true);
+    y += renderer.getLineHeight(UI_12_FONT_ID) + 4;
+  }
 }
 
 void KeyboardEntryActivity::onComplete(std::string text) {
