@@ -111,7 +111,7 @@ constexpr int kKeyPad = separate_key::kPad;
 constexpr int kQuoteMaxLines = 4;  // of the highlighted passage, above the answer
 constexpr int kQuoteRuleW = 3;
 constexpr int kQuoteIndent = 16;
-constexpr int kAnswerCueH = 132;                     // the Done / Follow up keys under the text
+constexpr int kAnswerCueH = 132;                     // the Follow up / Done keys under the text
 constexpr int kFlatBarBand = 16;                     // added when the page bar lies over those keys
 constexpr int kFollowUpTapH = kKeyH + kSheetMargin;  // a tap this close to the bottom opens the follow-ups
 
@@ -1327,9 +1327,9 @@ void LibrarianAskActivity::loop() {
         requestUpdate();
       } else if (ty >= renderer.getScreenHeight() - kFollowUpTapH) {
         if (tx < renderer.getScreenWidth() / 2) {
-          finish();
-        } else {
           showFollowUp();
+        } else {
+          finish();
         }
       } else if (tx < renderer.getScreenWidth() / 3) {
         if (currentPage > 0) {
@@ -1460,7 +1460,7 @@ void LibrarianAskActivity::renderLoading() {
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }
 
-// The answer set like a book page, over keys to leave or to follow up.
+// The answer set like a book page, over keys to follow up or to leave.
 void LibrarianAskActivity::drawAnswerPage() {
   const Rect area = answerArea();
   const int lineH = answerLineHeight();
@@ -1491,8 +1491,8 @@ void LibrarianAskActivity::drawAnswerPage() {
     separate_key::drawOutline(renderer, Rect{x, buttonY, buttonW, kKeyH}, false);
     separate_key::drawLabel(renderer, Rect{x, buttonY, buttonW, kKeyH}, label);
   };
-  button(kSheetMargin, tr(STR_DONE));
-  button(screenW - kSheetMargin - buttonW, "Follow up");
+  button(kSheetMargin, "Follow up");
+  button(screenW - kSheetMargin - buttonW, tr(STR_DONE));
   chunked_scrollbar::draw(renderer, answerScrollTrack(), currentPage, static_cast<int>(answerPages.size()));
 }
 
