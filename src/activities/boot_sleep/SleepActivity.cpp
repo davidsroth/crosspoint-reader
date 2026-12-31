@@ -37,6 +37,7 @@
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
 #include "util/BookProgress.h"
+#include "util/FinishedBooks.h"
 #include "util/GlyphLibrary.h"
 #include "util/Sideways.h"
 
@@ -1253,6 +1254,7 @@ void SleepActivity::renderDefaultSleepScreen() const {
   std::string bookPath = APP_STATE.openEpubPath;
   std::string bookTitle;
   std::string bookAuthor;
+  if (!bookPath.empty() && finished::isDone(bookPath)) bookPath.clear();
   const auto& recents = RECENT_BOOKS.getBooks();
   for (const auto& b : recents) {
     if (!bookPath.empty() && b.path == bookPath) {
@@ -1261,10 +1263,14 @@ void SleepActivity::renderDefaultSleepScreen() const {
       break;
     }
   }
-  if (bookTitle.empty() && !recents.empty()) {
-    if (bookPath.empty()) bookPath = recents.front().path;
-    bookTitle = recents.front().title;
-    bookAuthor = recents.front().author;
+  if (bookTitle.empty()) {
+    for (const auto& b : recents) {
+      if (RecentBooksStore::isMissing(b) || finished::isDone(b.path)) continue;
+      bookPath = b.path;
+      bookTitle = b.title;
+      bookAuthor = b.author;
+      break;
+    }
   }
 
   // Held sideways when books are: the words take a column on the left, the glyph the right.
@@ -1283,11 +1289,9 @@ void SleepActivity::renderDefaultSleepScreen() const {
   // defaults under GLYPH_DIR (publication, genre, author, default.bmp).
   std::string customPath;
   int glyphX = 0, glyphY = 0, glyphW = 0, glyphH = 0;
-  const auto drawGlyphFile = [this, sideways, &glyphX, &glyphY, &glyphW, &glyphH](const std::string& path,
-                                                                                   int overrideW = 0,
-                                                                                   int overrideH = 0,
-                                                                                   int overrideX = 0,
-                                                                                   int overrideY = 0) {
+  const auto drawGlyphFile = [this, sideways, &glyphX, &glyphY, &glyphW, &glyphH](
+                                 const std::string& path, int overrideW = 0, int overrideH = 0, int overrideX = 0,
+                                 int overrideY = 0) {
     HalFile file;
     if (!Storage.openFileForRead("SLP", path, file)) return false;
     Bitmap bmp(file);
@@ -1297,7 +1301,8 @@ void SleepActivity::renderDefaultSleepScreen() const {
       const int drawW = overrideW > 0 ? overrideW : std::min(bmp.getWidth(), maxSide);
       const int drawH = overrideH > 0 ? overrideH : std::min(bmp.getHeight(), maxSide);
       const int left = sideways ? kGlyphLeft : 0;
-      const int x = overrideW > 0 ? overrideX : left + (renderer.getScreenWidth() - left - (sideways ? 8 : 0) - drawW) / 2;
+      const int x =
+          overrideW > 0 ? overrideX : left + (renderer.getScreenWidth() - left - (sideways ? 8 : 0) - drawW) / 2;
       const int y = overrideH > 0 ? overrideY : (renderer.getScreenHeight() - drawH) / 2 - (sideways ? 0 : 42);
       drawn = renderer.drawBitmap(bmp, x, y, drawW, drawH);
       if (drawn) {
@@ -1420,8 +1425,8 @@ void SleepActivity::renderDefaultSleepScreen() const {
     const float comY = inkCount > 0 ? static_cast<float>(sumY / inkCount) : mec.cy;
     const float anchorX = mec.cx * (1.0f - kCentroidBlend) + comX * kCentroidBlend;
     const float anchorY = mec.cy * (1.0f - kCentroidBlend) + comY * kCentroidBlend;
-    const float targetCx = sideways ? kGlyphLeft + (renderer.getScreenWidth() - kGlyphLeft - 8) * 0.5f
-                                    : renderer.getScreenWidth() * 0.5f;
+    const float targetCx =
+        sideways ? kGlyphLeft + (renderer.getScreenWidth() - kGlyphLeft - 8) * 0.5f : renderer.getScreenWidth() * 0.5f;
     const float targetCy = sideways ? renderer.getScreenHeight() * 0.5f : renderer.getScreenHeight() * 0.5f - 42.0f;
     const int shiftX = static_cast<int>(std::lround(targetCx - anchorX));
     const int shiftY = static_cast<int>(std::lround(targetCy - anchorY));
@@ -1455,9 +1460,9 @@ void SleepActivity::renderDefaultSleepScreen() const {
                                kEdgeGap;
     const float sCx = kGlyphLeft + (longSide - kGlyphLeft - 8) * 0.5f + dx;
     const float sCy = shortSide * 0.5f + dy;
-    const float maxRSideways =
-        std::min({sCx - kGlyphLeft, longSide - kEdgeBorderPx - sCx, sCy - kEdgeBorderPx, shortSide - kEdgeBorderPx - sCy}) -
-        kEdgeGap;
+    const float maxRSideways = std::min({sCx - kGlyphLeft, longSide - kEdgeBorderPx - sCx, sCy - kEdgeBorderPx,
+                                         shortSide - kEdgeBorderPx - sCy}) -
+                               kEdgeGap;
     const float maxR = std::max(0.0f, std::min(maxRPortrait, maxRSideways));
     const float wantR = std::max(kCircleMinR, mec.r * kCircleMargin);
     if (wantR <= maxR && wantR > 0.0f) {

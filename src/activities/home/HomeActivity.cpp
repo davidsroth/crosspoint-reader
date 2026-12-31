@@ -44,6 +44,7 @@
 #include "network/BleCompanion.h"
 #include "util/ArticleThumb.h"
 #include "util/BookProgress.h"
+#include "util/FinishedBooks.h"
 #include "util/Sideways.h"
 
 namespace {
@@ -195,7 +196,7 @@ void HomeActivity::loadRecentBooks(int maxBooks) {
     }
 
     // Skip if file no longer exists
-    if (RecentBooksStore::isMissing(book)) {
+    if (RecentBooksStore::isMissing(book) || finished::isDone(book.path)) {
       continue;
     }
 
@@ -237,7 +238,7 @@ void HomeActivity::fillCoverGridFromLibrary() {
       continue;
     if (std::any_of(recentBooks.begin(), recentBooks.end(),
                     [&](const RecentBook& existing) { return existing.path == book.path; }) ||
-        RecentBooksStore::isMissing(book))
+        finished::isDone(book.path) || RecentBooksStore::isMissing(book))
       continue;
     if (!index.readTitle(record, book.title) && !index.readName(record, book.title)) continue;
     index.readAuthor(record, book.author);

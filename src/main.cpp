@@ -51,6 +51,9 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#if FREEINK_DEVICE_PICCO
+#include "activities/boot_sleep/LockPeek.h"
+#endif
 #include "KOReaderCredentialStore.h"
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
@@ -601,9 +604,16 @@ static void syncBookOnSleep(const bool allowNetwork) {
 #if FREEINK_DEVICE_PICCO
 // Holds sleep on USB power without drawing any charging strip over the lock screen.
 // Returns true when a long press of the power button ends the hold.
+// A quick look at the time leaves the light off; resume and boot turn it on for a real wake.
+static bool peekWhileUsbPowered() {
+  const bool wake = lockpeek::show(renderer);
+  display.powerOffBetweenFrames();
+  return wake;
+}
+
 static bool holdSleepWhileUsbPowered() {
   if (!gpio.isUsbConnected()) return false;
-  return powerManager.holdWhileUsbPowered(gpio, nullptr);
+  return powerManager.holdWhileUsbPowered(gpio, nullptr, peekWhileUsbPowered);
 }
 #endif
 
@@ -658,12 +668,17 @@ void repaintForClickSleep() {
 }
 #endif
 
+// What the settings file holds. Auto-rotate turns the screen without saving.
+static uint8_t orientationOnCard = 0;
+
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
 #if FREEINK_DEVICE_PAPERS3
   noteRunState(RunState::Asleep);
 #endif
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+  // Waking reads the card, so it must have the way the screen is turned now.
+  if (SETTINGS.orientation != orientationOnCard && SETTINGS.saveToFile()) orientationOnCard = SETTINGS.orientation;
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
   // awake for a long time. SETTINGS.frontlightOn keeps the preference for wake.
@@ -692,6 +707,9 @@ void enterDeepSleep(bool fromTimeout = false) {
   APP_STATE.saveToFile();
 
   const bool canSaveSleepFrame = activityManager.goToSleep(fromTimeout);
+#if FREEINK_DEVICE_PICCO
+  lockpeek::keepLockScreen(renderer, canSaveSleepFrame);
+#endif
 
   if (canSaveSleepFrame && isQuickResumeSleep) {
     saveSleepFrameBuffer();
@@ -850,7 +868,7 @@ void setup() {
       pinMode(pwrPin, INPUT_PULLUP);
       const auto pwrDown = [pwrPin]() { return digitalRead(pwrPin) == LOW; };
       constexpr unsigned long PICCO_WAKE_HOLD_MS = 180;
-      constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 650;
+      constexpr unsigned long PICCO_DOUBLE_TAP_WINDOW_MS = 400;
       const bool downAtEntry = pwrDown();
       if (downAtEntry) {
         const unsigned long checkStart = millis();
@@ -1020,6 +1038,7 @@ void setup() {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
   SETTINGS.loadFromFile();
+  orientationOnCard = SETTINGS.orientation;
   // CrossPointSettings.h already defaults Picco's slideSwitchAction to
   // SLIDE_SWITCH_ROTATION_LOCK when the key is absent; never clobber an explicit
   // user selection of Frontlight on subsequent boots.
@@ -1062,9 +1081,15 @@ void setup() {
   // Restore the monotonic clock floor before anything reads time() (event
   // timestamps, loan-expiry checks).
   trustedtime::init();
-  bleturner::begin(pageturner::host, SETTINGS.ble);
-  // Not after a panic: a fault in the radio start must not repeat on every boot.
-  if (!rebootedFromPanic && !recoveryFirmwareMode) bleCompanion.begin();
+  bool singleClickWake = false;
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  singleClickWake = HalPowerManager::consumeSingleClickWake();
+#endif
+  if (!singleClickWake) {
+    bleturner::begin(pageturner::host, SETTINGS.ble);
+    // Not after a panic: a fault in the radio start must not repeat on every boot.
+    if (!rebootedFromPanic && !recoveryFirmwareMode) bleCompanion.begin();
+  }
 
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
@@ -1129,7 +1154,7 @@ void setup() {
                               : slideSwitchOwnsLight()
                                   ? gpio.isToggleSwitchOn()
                                   : (SETTINGS.frontlightOn != 0 && SETTINGS.frontlightRestoreOnWake != 0);
-  Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn);
+  Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn && !singleClickWake);
   // No light to toggle: drop the action so single clicks do not wait for a double click.
   if (!Frontlight.present() && SETTINGS.doublePwrBtn == CrossPointSettings::PWR_FRONTLIGHT) {
     SETTINGS.doublePwrBtn = CrossPointSettings::IGNORE;
@@ -1175,6 +1200,24 @@ void setup() {
     display.deepSleep();
     Storage.prepareForDeepSleep();
     powerManager.startDeepSleep(gpio);
+  }
+#endif
+
+#if FREEINK_DEVICE_PICCO
+  if (singleClickWake) {
+    Frontlight.setOn(false);  // the slide switch may have just turned it on
+    if (!lockpeek::show(renderer)) {
+      halTiltSensor.deepSleep();
+      display.deepSleep();
+      Storage.prepareForDeepSleep();
+      powerManager.startDeepSleep(gpio);
+    }
+    // Double-clicked or held: finish waking. Let go first, or the release reads as a click to sleep.
+    while (gpio.isPowerButtonPhysicallyPressed()) delay(3);
+    display.requestResync();
+    Frontlight.setOn(slideSwitchOwnsLight() ? gpio.isToggleSwitchOn() : restoreLightOn);
+    bleturner::begin(pageturner::host, SETTINGS.ble);
+    bleCompanion.begin();
   }
 #endif
 

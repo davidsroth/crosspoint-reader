@@ -119,6 +119,12 @@ void HalPowerManager::sleepOnExpanderKey() const {
 }
 #endif
 
+#if FREEINK_DEVICE_PICCO
+namespace {
+constexpr uint32_t ULP_VAR_PEEK = 122;  // set when the wake was a single click
+}
+#endif
+
 void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton) const {
 #if FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO
   // The frontlight driver and touch share I2C; turn the light off before touch
@@ -251,7 +257,7 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
       L_STATE_IDLE = 1,
       L_STATE_TAP1 = 2,
       L_TAP1_REL = 3,
-      L_RESET_IDLE = 4,
+      L_PEEK = 4,
       L_DO_WAKE = 5,
       L_DONE = 6,
     };
@@ -267,13 +273,13 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
         M_BE(L_STATE_IDLE, 0),
         M_BE(L_STATE_TAP1, 1),
 
-        // STATE == 2: WAIT_TAP2 (listen up to ~650 ms at 15 ms/tick for Tap #2)
+        // STATE == 2: WAIT_TAP2 (listen up to ~400 ms at 15 ms/tick for Tap #2)
         I_MOVR(R0, R2),
         M_BE(L_DO_WAKE, 0),  // pressed -> double-click confirmed!
         I_LD(R0, R3, ULP_VAR_CNT),
         I_ADDI(R0, R0, 1),
         I_ST(R0, R3, ULP_VAR_CNT),
-        M_BG(L_RESET_IDLE, 43),  // > 645 ms -> timeout back to IDLE
+        M_BG(L_PEEK, 26),  // > 400 ms with no second tap -> a single click
         I_HALT(),
 
         // STATE == 0: IDLE
@@ -304,12 +310,11 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
         I_ST(R0, R3, ULP_VAR_CNT),
         I_HALT(),
 
-        // Timeout -> IDLE
-        M_LABEL(L_RESET_IDLE),
-        I_MOVI(R0, 0),
-        I_ST(R0, R3, ULP_VAR_STATE),
-        I_ST(R0, R3, ULP_VAR_CNT),
-        I_HALT(),
+        // Single click -> wake just long enough to show the time
+        M_LABEL(L_PEEK),
+        I_MOVI(R0, 1),
+        I_ST(R0, R3, ULP_VAR_PEEK),
+        M_BX(L_DO_WAKE),
 
         // Wake main CPU & stop ULP timer
         M_LABEL(L_DO_WAKE),
@@ -335,6 +340,7 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 
     RTC_SLOW_MEM[ULP_VAR_STATE] = 0;
     RTC_SLOW_MEM[ULP_VAR_CNT] = 0;
+    RTC_SLOW_MEM[ULP_VAR_PEEK] = 0;
     size_t progSize = sizeof(prog) / sizeof(ulp_insn_t);
     if (ulp_process_macros_and_load(0, prog, &progSize) == ESP_OK && ulp_set_wakeup_period(0, 15000) == ESP_OK &&
         ulp_run(0) == ESP_OK && esp_sleep_enable_ulp_wakeup() == ESP_OK) {
@@ -351,7 +357,15 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton)
 }
 
 #if FREEINK_DEVICE_PICCO
-bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent)) const {
+bool HalPowerManager::consumeSingleClickWake() {
+  if (esp_reset_reason() != ESP_RST_DEEPSLEEP || esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_ULP) return false;
+  const bool single = (RTC_SLOW_MEM[ULP_VAR_PEEK] & 0xFFFF) == 1;  // the ULP keeps its PC in the upper half
+  RTC_SLOW_MEM[ULP_VAR_PEEK] = 0;
+  return single;
+}
+
+bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent),
+                                          bool (*onSingleClick)()) const {
   if (!gpio.isUsbConnected()) return false;
   LOG_DBG("PWR", "USB power present, holding in low-clock sleep poll");
   const auto powerPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
@@ -380,7 +394,7 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
 
   constexpr unsigned long USB_POLL_INTERVAL_MS = 1000;
   constexpr unsigned long USB_WAKE_HOLD_MS = 240;
-  constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 650;
+  constexpr unsigned long USB_DOUBLE_TAP_WINDOW_MS = 400;
 
   while (true) {
     const unsigned long now = millis();
@@ -426,7 +440,7 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
         }
         delay(3);
       }
-      // Listen up to 650 ms for Tap #2 (>= 2 consecutive LOW samples = >= 6 ms)
+      // Listen up to 400 ms for Tap #2 (>= 2 consecutive LOW samples = >= 6 ms)
       const unsigned long tapWindowStart = millis();
       int lowCount = 0;
       while ((millis() - tapWindowStart) < USB_DOUBLE_TAP_WINDOW_MS) {
@@ -439,6 +453,11 @@ bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool c
           lowCount = 0;
         }
         delay(3);
+      }
+      if (onSingleClick) {
+        setCpuFrequencyMhz(savedCpuMhz);
+        if (onSingleClick()) return true;  // clicked again while it showed
+        if (savedCpuMhz > 80) setCpuFrequencyMhz(80);
       }
     }
     delay(3);

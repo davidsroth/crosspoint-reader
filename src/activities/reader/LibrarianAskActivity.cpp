@@ -50,11 +50,11 @@ struct LibrarianPrompt {
 namespace {
 
 constexpr LibrarianPrompt kNonfiction[] = {
-    {StrId::STR_ASK_EXPLAIN, "Explain what this passage is saying, in plain terms, and why it matters.", KeyMark::Dot},
     {StrId::STR_ASK_CONTEXTUALIZE,
      "Put this passage in context. Cover the events, ideas and figures that it refers to, or that bear on how and "
      "why the author wrote it. Look to the world around the book more than to where the passage falls within it.",
      KeyMark::Target},
+    {StrId::STR_ASK_EXPLAIN, "Explain what this passage is saying, in plain terms, and why it matters.", KeyMark::Dot},
     {StrId::STR_ASK_CONNECT,
      "Find where this turns up elsewhere in this book and in my other books, searching the library. Say which book and "
      "where, and say so plainly if you find nothing.",
@@ -66,14 +66,14 @@ constexpr LibrarianPrompt kNonfiction[] = {
 };
 
 constexpr LibrarianPrompt kFiction[] = {
-    {StrId::STR_ASK_EXPLAIN,
-     "Explain what is happening or being said in this passage, in plain terms. Do not give away anything past what "
-     "I have read.",
-     KeyMark::Dot},
     {StrId::STR_ASK_CONTEXTUALIZE,
      "Provide historical background for this passage: the events, people and terms it refers to. Do not give away "
      "anything past what I have read.",
      KeyMark::Target},
+    {StrId::STR_ASK_EXPLAIN,
+     "Explain what is happening or being said in this passage, in plain terms. Do not give away anything past what "
+     "I have read.",
+     KeyMark::Dot},
 };
 
 constexpr LibrarianPrompt kFollowUp[] = {
@@ -88,9 +88,9 @@ constexpr LibrarianPrompt kFollowUp[] = {
      KeyMark::Diamond},
 };
 
-// "Explain" for a single selected word. It stands in for the passage's own explain key.
+// "Define" for a single selected word. It stands in for the passage's "Explain" key.
 constexpr LibrarianPrompt kExplainWord = {
-    StrId::STR_ASK_EXPLAIN,
+    StrId::STR_ASK_DEFINE,
     "Explain the selected word as it is used here. Start with what it means in this sentence, then add only what is "
     "needed to see why it is used, such as an older or technical sense, a reference or a foreign phrase. Two or three "
     "sentences. Do not give away anything past what I have read.",
@@ -194,9 +194,8 @@ LibrarianAskActivity::Sheet LibrarianAskActivity::computeSheet() const {
     for (const auto& p : kFollowUp) add(p);
   } else {
     const bool word = isSingleWord(ctx.selection);
-    if (word) add(kExplainWord);
     const auto addPassage = [&](const LibrarianPrompt& p) {
-      if (!word || p.label != StrId::STR_ASK_EXPLAIN) add(p);
+      add(word && p.label == StrId::STR_ASK_EXPLAIN ? kExplainWord : p);
     };
     if (fiction) {
       for (const auto& p : kFiction) addPassage(p);

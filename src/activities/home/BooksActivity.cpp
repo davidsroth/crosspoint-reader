@@ -31,6 +31,7 @@
 #include "util/ArticleThumb.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookProgress.h"
+#include "util/FinishedBooks.h"
 #include "util/GlyphLibrary.h"
 #include "util/JsonFile.h"
 #include "util/LibrarianArt.h"
@@ -39,8 +40,8 @@
 
 namespace {
 constexpr char SHELF_CACHE[] = "/.crosspoint/librarian_shelf.json";  // so the list shows without Wi-Fi
-// Books marked finished by hand: server ids, or paths for books only on the card. The reading place is kept.
-constexpr char FINISHED_FILE[] = "/.crosspoint/finished.json";
+// Books marked finished by hand (see finished::isDone). The reading place is kept.
+using finished::MARKS_FILE;
 
 std::string finishedKey(const std::string& id, const std::string& path) { return id.empty() ? path : id; }
 
@@ -268,15 +269,26 @@ void BooksActivity::findOnCard() {
   for (auto& book : local) books.push_back(std::move(book));
 
   JsonDocument marked;
-  const String raw = Storage.readFile(FINISHED_FILE);
+  const String raw = Storage.readFile(MARKS_FILE);
   if (!raw.isEmpty() && deserializeJson(marked, raw.c_str()) != DeserializationError::Ok) marked.clear();
   // Progress is read as a book comes on screen: for a whole shelf it took seconds.
+  std::vector<std::string> unfiled;  // marked by id before the path was kept too
+  const auto has = [&marked](const std::string& wanted) {
+    for (const JsonVariantConst key : marked.as<JsonArrayConst>()) {
+      if (wanted == (key | "")) return true;
+    }
+    return false;
+  };
   for (auto& book : books) {
     book.progress = PROGRESS_UNREAD;
-    book.finished = false;
-    for (const JsonVariantConst key : marked.as<JsonArrayConst>()) {
-      if (finishedKey(book.id, book.path) == (key | "")) book.finished = true;
-    }
+    book.finished = has(finishedKey(book.id, book.path));
+    if (book.finished && !book.path.empty() && !has(book.path)) unfiled.push_back(book.path);
+  }
+  if (!unfiled.empty()) {
+    for (const auto& path : unfiled) marked.as<JsonArray>().add(path);
+    String out;
+    serializeJson(marked, out);
+    Storage.writeFile(MARKS_FILE, out);
   }
 }
 
@@ -488,19 +500,22 @@ void BooksActivity::launchSearch() {
 
 void BooksActivity::toggleFinished(Book& book) {
   JsonDocument marked;
-  const String raw = Storage.readFile(FINISHED_FILE);
+  const String raw = Storage.readFile(MARKS_FILE);
   if (!raw.isEmpty() && deserializeJson(marked, raw.c_str()) != DeserializationError::Ok) marked.clear();
   const std::string key = finishedKey(book.id, book.path);
   JsonDocument next;
   JsonArray keys = next.to<JsonArray>();
   for (const JsonVariantConst entry : marked.as<JsonArrayConst>()) {
-    if (key != (entry | "")) keys.add(entry);
+    if (key != (entry | "") && (book.path.empty() || book.path != (entry | ""))) keys.add(entry);
   }
   book.finished = !book.finished;
-  if (book.finished) keys.add(key);
+  if (book.finished) {
+    keys.add(key);
+    if (!book.path.empty() && book.path != key) keys.add(book.path);
+  }
   String out;
   serializeJson(next, out);
-  if (!Storage.writeFile(FINISHED_FILE, out)) status = "could not save";
+  if (!Storage.writeFile(MARKS_FILE, out)) status = "could not save";
 }
 
 int BooksActivity::menuActions(Action* out) const {
