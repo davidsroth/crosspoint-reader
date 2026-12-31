@@ -2076,6 +2076,7 @@ void EpubReaderActivity::renderBook() {
     partialRebuildStartFailed = false;
 
     const bool cacheLoaded = section->loadSectionFile(renderSpec);
+    placedOffset.reset();
     // nextPageNumber may come from the other orientation's layout. It is right for this one only if that page
     // starts at the remembered text; otherwise the text offset finds the page below.
     if (cacheLoaded && cachedVisibleTextOffset.has_value() && nextPageNumber >= 0 &&
@@ -2218,6 +2219,8 @@ void EpubReaderActivity::renderBook() {
     if (offsetJump.has_value()) {
       if (const auto offsetPage = section->getPageForVisibleTextOffset(*offsetJump)) {
         section->currentPage = *offsetPage;
+        placedOffset = offsetJump;
+        placedPage = *offsetPage;
         clearDeferredReposition();
       }
     }
@@ -2432,6 +2435,8 @@ bool EpubReaderActivity::applyDeferredReposition() {
     if (cachedVisibleTextOffset.has_value()) {
       if (const auto offsetPage = section->getPageForVisibleTextOffset(*cachedVisibleTextOffset)) {
         newPage = *offsetPage;
+        placedOffset = cachedVisibleTextOffset;
+        placedPage = newPage;
         mappedOffset = true;
       }
     }
@@ -2492,6 +2497,12 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
 }
 
 void EpubReaderActivity::rememberCurrentContentOffset() {
+  // Until the reader leaves the page, keep the offset that chose it: starting again from the page's own start
+  // would move the place back a little with every rotation.
+  if (section && placedOffset.has_value() && section->currentPage == placedPage) {
+    cachedVisibleTextOffset = placedOffset;
+    return;
+  }
   cachedVisibleTextOffset.reset();
   if (section && section->currentPage >= 0 && section->currentPage < section->pageCount) {
     cachedVisibleTextOffset = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(section->currentPage));

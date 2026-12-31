@@ -38,6 +38,9 @@ class EpubReaderActivity final : public ReaderActivity {
   int cachedSpineIndex = 0;
   int cachedChapterTotalPageCount = 0;
   std::optional<uint32_t> cachedVisibleTextOffset;
+  // The text offset that chose placedPage in the loaded layout. It may lie past the page's start.
+  std::optional<uint32_t> placedOffset;
+  int placedPage = 0;
   std::optional<uint32_t> currentPageVisibleOffset;
   std::optional<uint32_t> pendingOffsetJump;
   unsigned long lastPageTurnTime = 0UL;

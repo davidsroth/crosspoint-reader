@@ -18,6 +18,9 @@ open_chapter = between(
     "    const bool cacheLoaded = section->loadSectionFile(renderSpec);",
     "    if (!pendingAnchor.empty()) {\n      auto page = section->findAnchor(pendingAnchor);",
 )
+remember = (
+    between(reader, "void EpubReaderActivity::rememberCurrentContentOffset() {", "\n}\n") + "\n}\n"
+).replace("EpubReaderActivity::", "")
 section_path = between(section, "static std::string sectionFilePath(", "\n}\n") + "\n}\n"
 
 harness = r"""
@@ -97,7 +100,8 @@ struct Reader {
   std::unique_ptr<FakeSection> section;
   int currentSpineIndex = 3, cachedSpineIndex = 3, nextPageNumber = 0, cachedChapterTotalPageCount = 0;
   int pagesUntilFullRefresh = 0;
-  std::optional<uint32_t> cachedVisibleTextOffset, pendingOffsetJump;
+  std::optional<uint32_t> cachedVisibleTextOffset, pendingOffsetJump, placedOffset;
+  int placedPage = 0;
   std::optional<int> pendingPageJump;
   std::string pendingAnchor;
   bool pendingPercentJump = false, buildPopupPending = false;
@@ -105,6 +109,18 @@ struct Reader {
   bool makeRoomForChapterBuild() { return true; }
   void showBuildError(const char* = "") { assert(false); }
   void showBuildPopup(GfxRenderer&, int&) {}
+
+@REMEMBER@
+  // What applyOrientation() does, then the render that follows it.
+  void rotateTo(const std::vector<uint32_t>& starts) {
+    rememberCurrentContentOffset();
+    cachedChapterTotalPageCount = section->pageCount;
+    nextPageNumber = section->currentPage;
+    section = std::make_unique<FakeSection>();
+    section->starts = starts;
+    section->saved = starts.size();
+    openChapter();
+  }
 
   void openChapter() {
 @OPEN@
@@ -171,6 +187,22 @@ int main() {
     assert(r.section->currentPage == 5);
   }
   {
+    // Turning there and back returns to the same page, however often. A page turn starts from the new page.
+    const auto portrait = pages(200, 1000);
+    const auto sideways = pages(290, 690);
+    Reader r = open(portrait, 200, 100, 100000);
+    for (int i = 0; i < 5; ++i) {
+      r.rotateTo(sideways);
+      assert(r.section->currentPage == 144);  // starts at 99360, before the remembered text
+      r.rotateTo(portrait);
+      assert(r.section->currentPage == 100);
+    }
+    r.rotateTo(sideways);
+    r.section->currentPage = 142;  // starts at 97980
+    r.rotateTo(portrait);
+    assert(r.section->currentPage == 97);
+  }
+  {
     // An explicit page jump still wins over the remembered text.
     Reader r;
     r.section = std::make_unique<FakeSection>();
@@ -184,7 +216,7 @@ int main() {
   }
 }
 """
-harness = harness.replace("@PATH@", section_path).replace("@OPEN@", open_chapter)
+harness = harness.replace("@REMEMBER@", remember).replace("@PATH@", section_path).replace("@OPEN@", open_chapter)
 
 with tempfile.TemporaryDirectory() as tmp:
     cpp, exe = Path(tmp) / "t.cpp", Path(tmp) / "t"
