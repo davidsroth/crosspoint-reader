@@ -167,7 +167,11 @@ void RecoveryUpdateActivity::check() {
   if (!ok || deserializeJson(doc, body) != DeserializationError::Ok) return fail(tr(STR_DOWNLOAD_FAILED));
   total = doc["size"] | 0U;
   builtAt = std::string(doc["builtAt"] | "").substr(0, 16);
+#ifdef SIMULATOR
+  const esp_partition_t* app = nullptr;
+#else
   const esp_partition_t* app = esp_ota_get_running_partition();
+#endif
   signature = fromHex(doc["signature"] | "");
   if (total == 0 || signature.empty() || !app || total > app->size) return fail(tr(STR_INVALID_FIRMWARE));
   confirm();
@@ -215,6 +219,9 @@ bool RecoveryUpdateActivity::download() {
 
 // Checks the file, leaves the marker and boots the recovery partition.
 void RecoveryUpdateActivity::install() {
+#ifdef SIMULATOR
+  fail(tr(STR_UPDATE_FAILED));
+#else
   show(State::Validating);
   requestUpdateAndWait();
   const esp_partition_t* app = esp_ota_get_running_partition();
@@ -242,6 +249,7 @@ void RecoveryUpdateActivity::install() {
   show(State::Restarting);
   requestUpdateAndWait();
   ESP.restart();
+#endif
 }
 
 void RecoveryUpdateActivity::render(RenderLock&&) {

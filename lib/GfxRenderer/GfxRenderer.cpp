@@ -704,6 +704,25 @@ void GfxRenderer::drawPixel(const int x, const int y, const bool state) const {
   }
 }
 
+bool GfxRenderer::isPixelBlack(int x, int y) const {
+  if (uiScaleActive_) {
+    const PhysicalScope off(*this);
+    return isPixelBlack(sp(x), sp(y));
+  }
+  if (x < 0 || y < 0 || x >= getScreenWidth() || y >= getScreenHeight()) return false;
+  int phyX = 0;
+  int phyY = 0;
+  rotateCoordinates(orientation, x, y, &phyX, &phyY, panelWidth, panelHeight);
+  if (phyX < 0 || phyX >= panelWidth || phyY < 0 || phyY >= panelHeight) return false;
+  const uint8_t* target = getWriteTarget();
+  const int originY = getWriteOriginY();
+  const int writeRows = getWriteRows();
+  if (phyY < originY || phyY >= originY + writeRows) return false;
+  const uint32_t byteIndex = static_cast<uint32_t>(phyY - originY) * panelWidthBytes + (phyX >> 3);
+  const uint8_t mask = static_cast<uint8_t>(0x80u >> (phyX & 7));
+  return (target[byteIndex] & mask) == 0;
+}
+
 int GfxRenderer::getTextWidth(const int fontId, const char* text, const EpdFontFamily::Style style,
                               const BidiUtils::BidiBaseDir baseDir) const {
   if (uiScaleActive_) {
@@ -2320,6 +2339,65 @@ bool GfxRenderer::glyphIntersectsStrip(int x0, int y0, int x1, int y1) const {
 void GfxRenderer::invertScreen() const {
   for (uint32_t i = 0; i < frameBufferSize; i++) {
     frameBuffer[i] = ~frameBuffer[i];
+  }
+}
+
+void GfxRenderer::invertRect(int x, int y, int width, int height) const {
+  if (uiScaleActive_) {
+    const PhysicalScope off(*this);
+    spRect(x, y, width, height);
+    invertRect(x, y, width, height);
+    return;
+  }
+  if (width <= 0 || height <= 0) return;
+
+  const int screenW = getScreenWidth();
+  const int screenH = getScreenHeight();
+  const int lx0 = std::max({0, x, clipLeft_});
+  const int ly0 = std::max({0, y, clipTop_});
+  const int lx1 = std::min({screenW, x + width, clipRight_});
+  const int ly1 = std::min({screenH, y + height, clipBottom_});
+  if (lx0 >= lx1 || ly0 >= ly1) return;
+
+  int paX, paY, pbX, pbY;
+  rotateCoordinates(orientation, lx0, ly0, &paX, &paY, panelWidth, panelHeight);
+  rotateCoordinates(orientation, lx1 - 1, ly1 - 1, &pbX, &pbY, panelWidth, panelHeight);
+
+  const int phyX0 = std::min(paX, pbX);
+  const int phyX1 = std::max(paX, pbX);
+  int phyY0 = std::min(paY, pbY);
+  int phyY1 = std::max(paY, pbY);
+
+  uint8_t* target = getWriteTarget();
+  const int originY = getWriteOriginY();
+  const int writeRows = getWriteRows();
+  phyY0 = std::max(phyY0, originY);
+  phyY1 = std::min(phyY1, originY + writeRows - 1);
+  if (phyY0 > phyY1) return;
+
+#if CROSSPOINT_GRAY_UI
+  if (grayFrameActive_ && !_stripActive) {
+    clearGrayRect(phyX0, phyY0, phyX1, phyY1);
+  }
+#endif
+
+  const int byteStart = phyX0 >> 3;
+  const int byteEnd = phyX1 >> 3;
+  const uint8_t headMask = static_cast<uint8_t>(0xFFu >> (phyX0 & 7));
+  const uint8_t tailMask = static_cast<uint8_t>(0xFFu << (7 - (phyX1 & 7)));
+  const int32_t panelStride = static_cast<int32_t>(panelWidthBytes);
+
+  for (int py = phyY0; py <= phyY1; ++py) {
+    uint8_t* row = target + static_cast<int32_t>(py - originY) * panelStride;
+    if (byteStart == byteEnd) {
+      row[byteStart] ^= static_cast<uint8_t>(headMask & tailMask);
+    } else {
+      row[byteStart] ^= headMask;
+      for (int bx = byteStart + 1; bx < byteEnd; ++bx) {
+        row[bx] ^= 0xFFu;
+      }
+      row[byteEnd] ^= tailMask;
+    }
   }
 }
 

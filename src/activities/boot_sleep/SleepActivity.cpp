@@ -1281,19 +1281,31 @@ void SleepActivity::renderDefaultSleepScreen() const {
 
   // Custom art, most specific first: the book's own sidecar, then the shared
   // defaults under GLYPH_DIR (publication, genre, author, default.bmp).
-  const auto drawGlyphFile = [this, sideways](const std::string& path) {
+  std::string customPath;
+  int glyphX = 0, glyphY = 0, glyphW = 0, glyphH = 0;
+  const auto drawGlyphFile = [this, sideways, &glyphX, &glyphY, &glyphW, &glyphH](const std::string& path,
+                                                                                   int overrideW = 0,
+                                                                                   int overrideH = 0,
+                                                                                   int overrideX = 0,
+                                                                                   int overrideY = 0) {
     HalFile file;
     if (!Storage.openFileForRead("SLP", path, file)) return false;
     Bitmap bmp(file);
     bool drawn = false;
     if (bmp.parseHeaders() == BmpReaderError::Ok) {
       const int maxSide = std::min(renderer.getScreenWidth(), renderer.getScreenHeight()) * 2 / 3;
-      const int drawW = std::min(bmp.getWidth(), maxSide);
-      const int drawH = std::min(bmp.getHeight(), maxSide);
+      const int drawW = overrideW > 0 ? overrideW : std::min(bmp.getWidth(), maxSide);
+      const int drawH = overrideH > 0 ? overrideH : std::min(bmp.getHeight(), maxSide);
       const int left = sideways ? kGlyphLeft : 0;
-      const int x = left + (renderer.getScreenWidth() - left - (sideways ? 8 : 0) - drawW) / 2;
-      const int y = (renderer.getScreenHeight() - drawH) / 2 - (sideways ? 0 : 42);
+      const int x = overrideW > 0 ? overrideX : left + (renderer.getScreenWidth() - left - (sideways ? 8 : 0) - drawW) / 2;
+      const int y = overrideH > 0 ? overrideY : (renderer.getScreenHeight() - drawH) / 2 - (sideways ? 0 : 42);
       drawn = renderer.drawBitmap(bmp, x, y, drawW, drawH);
+      if (drawn) {
+        glyphX = x;
+        glyphY = y;
+        glyphW = drawW;
+        glyphH = drawH;
+      }
     }
     file.close();
     return drawn;
@@ -1302,14 +1314,156 @@ void SleepActivity::renderDefaultSleepScreen() const {
   bool drewCustom = false;
   if (!bookPath.empty()) {
     for (const auto& path : glyphCandidates(bookPath, bookTitle, bookAuthor)) {
-      if ((drewCustom = drawGlyphFile(path))) break;
+      if ((drewCustom = drawGlyphFile(path))) {
+        customPath = path;
+        break;
+      }
     }
   }
 
   if (!drewCustom) {
     const uint8_t* glyph = selectBookGlyph(bookPath, bookTitle, bookAuthor);
-    drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, sideways ? 0 : -42,
-                      sideways ? (kGlyphLeft - 8) / 2 : 0);
+    const int xOff = sideways ? (kGlyphLeft - 8) / 2 : 0;
+    const int yOff = sideways ? 0 : -42;
+    drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, yOff, xOff);
+    glyphX = (renderer.getScreenWidth() - BookGlyphAssets::kGlyphSize) / 2 + xOff;
+    glyphY = (renderer.getScreenHeight() - BookGlyphAssets::kGlyphSize) / 2 + yOff;
+    glyphW = BookGlyphAssets::kGlyphSize;
+    glyphH = BookGlyphAssets::kGlyphSize;
+  }
+
+  // Minimal spanning circle and ink centroid of the rendered glyph, computed before
+  // text stamps are drawn so only glyph pixels are inside the inner frame.
+  struct Pt {
+    float x, y;
+  };
+  struct Circle {
+    float cx, cy, r;
+  };
+  auto distSq = [](Pt a, Pt b) { return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y); };
+  auto inCircle = [](Circle c, Pt p) {
+    const float dx = p.x - c.cx, dy = p.y - c.cy;
+    return dx * dx + dy * dy <= (c.r + 1e-3f) * (c.r + 1e-3f);
+  };
+  auto circle2 = [](Pt a, Pt b) -> Circle {
+    const float cx = 0.5f * (a.x + b.x), cy = 0.5f * (a.y + b.y);
+    return {cx, cy, 0.5f * std::hypot(a.x - b.x, a.y - b.y)};
+  };
+  auto circle3 = [](Pt a, Pt b, Pt c) -> Circle {
+    const float d = 2.0f * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if (std::fabs(d) < 1e-5f) return {0, 0, -1};
+    const float a2 = a.x * a.x + a.y * a.y, b2 = b.x * b.x + b.y * b.y, c2 = c.x * c.x + c.y * c.y;
+    const float ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
+    const float uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+    return {ux, uy, std::hypot(a.x - ux, a.y - uy)};
+  };
+
+  std::vector<Pt> pts;
+  double sumX = 0.0, sumY = 0.0;
+  size_t inkCount = 0;
+  const int scanX0 = std::max(kEdgeBorderPx, glyphX);
+  const int scanY0 = std::max(kEdgeBorderPx, glyphY);
+  const int scanX1 = std::min(renderer.getScreenWidth() - kEdgeBorderPx, glyphX + glyphW);
+  const int scanY1 = std::min(renderer.getScreenHeight() - kEdgeBorderPx, glyphY + glyphH);
+  pts.reserve(static_cast<size_t>(std::max(0, scanY1 - scanY0)) * 2);
+  for (int y = scanY0; y < scanY1; ++y) {
+    int xmin = scanX1, xmax = -1;
+    for (int x = scanX0; x < scanX1; ++x) {
+      if (renderer.isPixelBlack(x, y)) {
+        if (x < xmin) xmin = x;
+        if (x > xmax) xmax = x;
+        sumX += x;
+        sumY += y;
+        ++inkCount;
+      }
+    }
+    if (xmax >= xmin) {
+      pts.push_back({static_cast<float>(xmin), static_cast<float>(y)});
+      if (xmax != xmin) pts.push_back({static_cast<float>(xmax), static_cast<float>(y)});
+    }
+  }
+
+  bool hasMedallion = false;
+  Circle mec{0, 0, 0};
+  if (!pts.empty()) {
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = pts.size(); i > 1; --i) {
+      rng = rng * 1664525u + 1013904223u;
+      std::swap(pts[i - 1], pts[rng % i]);
+    }
+    mec = {pts[0].x, pts[0].y, 0.0f};
+    for (size_t i = 1; i < pts.size(); ++i) {
+      if (inCircle(mec, pts[i])) continue;
+      mec = {pts[i].x, pts[i].y, 0.0f};
+      for (size_t j = 0; j < i; ++j) {
+        if (inCircle(mec, pts[j])) continue;
+        mec = circle2(pts[i], pts[j]);
+        for (size_t k = 0; k < j; ++k) {
+          if (inCircle(mec, pts[k])) continue;
+          const Circle c3 = circle3(pts[i], pts[j], pts[k]);
+          if (c3.r >= 0.0f) {
+            mec = c3;
+          } else {
+            // Collinear points: largest pairwise circle covers all three.
+            Circle best = circle2(pts[i], pts[j]);
+            const Circle b2 = circle2(pts[i], pts[k]);
+            const Circle b3 = circle2(pts[j], pts[k]);
+            if (b2.r > best.r) best = b2;
+            if (b3.r > best.r) best = b3;
+            if (distSq({best.cx, best.cy}, pts[i]) >= 0) mec = best;
+          }
+        }
+      }
+    }
+    constexpr float kCentroidBlend = 0.55f;
+    const float comX = inkCount > 0 ? static_cast<float>(sumX / inkCount) : mec.cx;
+    const float comY = inkCount > 0 ? static_cast<float>(sumY / inkCount) : mec.cy;
+    const float anchorX = mec.cx * (1.0f - kCentroidBlend) + comX * kCentroidBlend;
+    const float anchorY = mec.cy * (1.0f - kCentroidBlend) + comY * kCentroidBlend;
+    const float targetCx = sideways ? kGlyphLeft + (renderer.getScreenWidth() - kGlyphLeft - 8) * 0.5f
+                                    : renderer.getScreenWidth() * 0.5f;
+    const float targetCy = sideways ? renderer.getScreenHeight() * 0.5f : renderer.getScreenHeight() * 0.5f - 42.0f;
+    const int shiftX = static_cast<int>(std::lround(targetCx - anchorX));
+    const int shiftY = static_cast<int>(std::lround(targetCy - anchorY));
+    if (shiftX != 0 || shiftY != 0) {
+      renderer.fillRect(kEdgeBorderPx, kEdgeBorderPx, renderer.getScreenWidth() - 2 * kEdgeBorderPx,
+                        renderer.getScreenHeight() - 2 * kEdgeBorderPx, false);
+      if (drewCustom) {
+        drawGlyphFile(customPath, glyphW, glyphH, glyphX + shiftX, glyphY + shiftY);
+      } else {
+        const uint8_t* glyph = selectBookGlyph(bookPath, bookTitle, bookAuthor);
+        const int xOff = (sideways ? (kGlyphLeft - 8) / 2 : 0) + shiftX;
+        const int yOff = (sideways ? 0 : -42) + shiftY;
+        drawCenteredGlyph(renderer, glyph, BookGlyphAssets::kGlyphSize, yOff, xOff);
+      }
+      mec.cx += static_cast<float>(shiftX);
+      mec.cy += static_cast<float>(shiftY);
+      renderer.drawRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), kEdgeBorderPx, true);
+    }
+
+    constexpr float kCircleMinR = 130.0f;
+    constexpr float kCircleMargin = 1.15f;
+    constexpr float kEdgeGap = 5.0f;
+    const float shortSide = static_cast<float>(std::min(renderer.getScreenWidth(), renderer.getScreenHeight()));
+    const float longSide = static_cast<float>(std::max(renderer.getScreenWidth(), renderer.getScreenHeight()));
+    const float dx = mec.cx - targetCx;
+    const float dy = mec.cy - targetCy;
+    const float pCx = shortSide * 0.5f + dx;
+    const float pCy = longSide * 0.5f - 42.0f + dy;
+    const float maxRPortrait = std::min({pCx - kEdgeBorderPx, shortSide - kEdgeBorderPx - pCx, pCy - kEdgeBorderPx,
+                                         longSide - kEdgeBorderPx - pCy}) -
+                               kEdgeGap;
+    const float sCx = kGlyphLeft + (longSide - kGlyphLeft - 8) * 0.5f + dx;
+    const float sCy = shortSide * 0.5f + dy;
+    const float maxRSideways =
+        std::min({sCx - kGlyphLeft, longSide - kEdgeBorderPx - sCx, sCy - kEdgeBorderPx, shortSide - kEdgeBorderPx - sCy}) -
+        kEdgeGap;
+    const float maxR = std::max(0.0f, std::min(maxRPortrait, maxRSideways));
+    const float wantR = std::max(kCircleMinR, mec.r * kCircleMargin);
+    if (wantR <= maxR && wantR > 0.0f) {
+      mec.r = wantR;
+      hasMedallion = true;
+    }
   }
 
   const int progress = bookPath.empty() ? -1 : loadBookProgress(bookPath);
@@ -1317,6 +1471,86 @@ void SleepActivity::renderDefaultSleepScreen() const {
   const int pctWidth = drawLockProgressStamp(renderer, progress, kEdgeBorderPx, sideways);
   const int authorTopY = drawLockAuthorStamp(renderer, bookAuthor, kEdgeBorderPx, sideways ? 0 : pctWidth, column);
   drawLockTitleStamp(renderer, bookTitle, kEdgeBorderPx, authorTopY, column);
+
+  // Fill the framed interior according to reading progress (left-to-right in
+  // landscape, bottom-to-top in portrait), keeping the minimal spanning circle
+  // (when r_mec <= 165 px) white and un-rimmed.
+  if (progress > 0) {
+    const int innerW = renderer.getScreenWidth() - 2 * kEdgeBorderPx;
+    const int innerH = renderer.getScreenHeight() - 2 * kEdgeBorderPx;
+    if (sideways) {
+      const int fillW = std::clamp((innerW * progress + 50) / 100, 1, innerW);
+      const int fillLeft = kEdgeBorderPx;
+      const int fillRight = kEdgeBorderPx + fillW;
+      if (!hasMedallion) {
+        renderer.invertRect(fillLeft, kEdgeBorderPx, fillW, innerH);
+      } else {
+        const int circleTop = std::max(kEdgeBorderPx, static_cast<int>(std::floor(mec.cy - mec.r)));
+        const int circleBottom = std::min(kEdgeBorderPx + innerH, static_cast<int>(std::ceil(mec.cy + mec.r)) + 1);
+        if (kEdgeBorderPx < circleTop) {
+          renderer.invertRect(fillLeft, kEdgeBorderPx, fillW, circleTop - kEdgeBorderPx);
+        }
+        for (int y = circleTop; y < circleBottom; ++y) {
+          const float dy = static_cast<float>(y) - mec.cy;
+          const float rem = mec.r * mec.r - dy * dy;
+          if (rem < 0.0f) {
+            renderer.invertRect(fillLeft, y, fillW, 1);
+            continue;
+          }
+          const float dx = std::sqrt(rem);
+          const int skipLeft = static_cast<int>(std::ceil(mec.cx - dx));
+          const int skipRight = static_cast<int>(std::floor(mec.cx + dx));
+          const int leftEnd = std::min(fillRight, skipLeft);
+          if (leftEnd > fillLeft) {
+            renderer.invertRect(fillLeft, y, leftEnd - fillLeft, 1);
+          }
+          const int rightStart = std::max(fillLeft, skipRight + 1);
+          if (fillRight > rightStart) {
+            renderer.invertRect(rightStart, y, fillRight - rightStart, 1);
+          }
+        }
+        if (circleBottom < kEdgeBorderPx + innerH) {
+          renderer.invertRect(fillLeft, circleBottom, fillW, (kEdgeBorderPx + innerH) - circleBottom);
+        }
+      }
+    } else {
+      const int fillH = std::clamp((innerH * progress + 50) / 100, 1, innerH);
+      const int fillTop = kEdgeBorderPx + innerH - fillH;
+      const int fillBottom = kEdgeBorderPx + innerH;
+      if (!hasMedallion) {
+        renderer.invertRect(kEdgeBorderPx, fillTop, innerW, fillH);
+      } else {
+        const int circleTop = std::max(fillTop, static_cast<int>(std::floor(mec.cy - mec.r)));
+        const int circleBottom = std::min(fillBottom, static_cast<int>(std::ceil(mec.cy + mec.r)) + 1);
+        if (fillTop < circleTop) {
+          renderer.invertRect(kEdgeBorderPx, fillTop, innerW, circleTop - fillTop);
+        }
+        for (int y = circleTop; y < circleBottom; ++y) {
+          const float dy = static_cast<float>(y) - mec.cy;
+          const float rem = mec.r * mec.r - dy * dy;
+          if (rem < 0.0f) {
+            renderer.invertRect(kEdgeBorderPx, y, innerW, 1);
+            continue;
+          }
+          const float dx = std::sqrt(rem);
+          const int skipLeft = static_cast<int>(std::ceil(mec.cx - dx));
+          const int skipRight = static_cast<int>(std::floor(mec.cx + dx));
+          const int leftEnd = std::min(kEdgeBorderPx + innerW, skipLeft);
+          if (leftEnd > kEdgeBorderPx) {
+            renderer.invertRect(kEdgeBorderPx, y, leftEnd - kEdgeBorderPx, 1);
+          }
+          const int rightStart = std::max(kEdgeBorderPx, skipRight + 1);
+          const int rightEnd = kEdgeBorderPx + innerW;
+          if (rightEnd > rightStart) {
+            renderer.invertRect(rightStart, y, rightEnd - rightStart, 1);
+          }
+        }
+        if (circleBottom < fillBottom) {
+          renderer.invertRect(kEdgeBorderPx, circleBottom, innerW, fillBottom - circleBottom);
+        }
+      }
+    }
+  }
 
   renderer.displayBuffer(kSleepClean);
   if (sideways) renderer.setOrientation(GfxRenderer::Orientation::Portrait);
