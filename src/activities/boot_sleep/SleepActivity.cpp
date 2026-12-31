@@ -1280,7 +1280,7 @@ void SleepActivity::renderDefaultSleepScreen() const {
   renderer.drawRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), kEdgeBorderPx, true);
 
   // Custom art, most specific first: the book's own sidecar, then the shared
-  // defaults under GLYPH_DIR (publication, author, genre, default.bmp).
+  // defaults under GLYPH_DIR (publication, genre, author, default.bmp).
   const auto drawGlyphFile = [this, sideways](const std::string& path) {
     HalFile file;
     if (!Storage.openFileForRead("SLP", path, file)) return false;

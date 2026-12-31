@@ -15,6 +15,6 @@ std::string glyphKey(const std::string& text);
 std::string glyphGenre(const std::string& title);
 
 // The image files that could stand for a book, most specific first: its own sidecar, then the shared
-// publication, author, genre and default art. Most of them will not exist.
+// publication, genre, author and default art. Most of them will not exist.
 std::vector<std::string> glyphCandidates(const std::string& bookPath, const std::string& title,
                                          const std::string& author);

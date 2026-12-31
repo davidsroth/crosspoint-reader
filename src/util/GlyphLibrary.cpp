@@ -49,8 +49,8 @@ std::vector<std::string> glyphCandidates(const std::string& bookPath, const std:
   if (authorKey == "foreignaffairs" || authorKey == "wwwforeignaffairscom" || authorKey == "councilonforeignrelations")
     add("publication", "foreignaffairs");
   if (bookPath.rfind("/Readeck/", 0) == 0) add("publication", "readeck");
-  add("author", authorKey);
   add("genre", glyphGenre(title));
+  add("author", authorKey);
   out.push_back(std::string(GLYPH_DIR) + "default.bmp");
   return out;
 }
