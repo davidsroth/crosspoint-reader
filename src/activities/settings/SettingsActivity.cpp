@@ -32,6 +32,7 @@
 #include "OpdsServerListActivity.h"
 #include "OtaUpdateActivity.h"
 #include "PairPhoneActivity.h"
+#include "RecoveryUpdateActivity.h"
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
@@ -238,8 +239,10 @@ void SettingsActivity::rebuildSettings() {
   // OTA fetches this board's own release asset (see OtaUpdater); boards whose
   // asset isn't published yet just report no update available. The Picco's
   // stock layout has one app slot (partitions_picco.csv), so it cannot update
-  // itself either way.
-  if (!BoardConfig::isPicco()) {
+  // itself either way: it hands a download to its recovery partition instead.
+  if (BoardConfig::isPicco()) {
+    addAction(SettingsSection::General, StrId::STR_INSTALL_UPDATE, SettingAction::RecoveryUpdate);
+  } else {
     addAction(SettingsSection::General, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates);
     addAction(SettingsSection::General, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate);
   }
@@ -520,6 +523,9 @@ void SettingsActivity::toggleSelectedSetting() {
       }
       case SettingAction::CheckForUpdates:
         startActivityForResult(std::make_unique<OtaUpdateActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::RecoveryUpdate:
+        startActivityForResult(std::make_unique<RecoveryUpdateActivity>(renderer, mappedInput), resultHandler);
         break;
       case SettingAction::SdFirmwareUpdate:
         startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput), resultHandler);

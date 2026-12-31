@@ -23,7 +23,7 @@ std::string glyphKey(const std::string& text) {
 std::string glyphGenre(const std::string& title) {
   const std::string wanted = glyphKey(title) + "\t";
   std::string table;
-  if (wanted.size() == 1 || !Storage.readFileToString("SLP", std::string(GLYPH_DIR) + "genres.tsv", 32 * 1024, table)) {
+  if (wanted.size() == 1 || !Storage.readFileToString("SLP", std::string(GLYPH_DIR) + "genres.tsv", 64 * 1024, table)) {
     return {};
   }
   for (size_t line = 0; line < table.size();) {

@@ -13,4 +13,8 @@ Result fetch(const std::string& baseUrl, const std::string& token, const std::st
              const std::string& title, const std::string& author);
 bool requestChange(const std::string& baseUrl, const std::string& token, const std::string& title,
                    const std::string& author, const std::string& note);
+
+// Mirrors the server's genre table and its author, genre, publication and default art into GLYPH_DIR, fetching what
+// changed. Art it fetched earlier and the server no longer lists is removed; other files on the card are left alone.
+void syncDefaults(const std::string& baseUrl, const std::string& token);
 }  // namespace librarianArt

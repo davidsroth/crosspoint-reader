@@ -10,6 +10,7 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "components/ChunkedScrollbar.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "components/icons/readerToolbarIcons.h"
 
@@ -26,13 +27,13 @@ constexpr fui::ActionId ACTION_ROW = 6;      // panel list row, value = row inde
 // Scrub row: two small round-cornered chapter buttons flanking a thin progress
 // track with a round knob -- the reading page's chrome is light, so the
 // controls stay slim rather than control-center sized.
-constexpr int16_t kScrubButton = 36;  // chapter step buttons (square)
+constexpr int16_t kScrubButton = 48;  // chapter step buttons (square)
 constexpr int16_t kScrubKnob = 16;    // round knob on the 2px progress track
 constexpr int16_t kScrubGap = 12;     // air between the buttons and the track
-// Tool row: a 24px glyph centred in each slot, the active slot in an outline
-// pill. The whole slot is the tap target; the row height sets its size.
-constexpr int16_t kToolRowH = 80;
-constexpr int16_t kToolPillInset = 10;
+// Tool row: three separate keys. The open panel's key has the thick outline.
+constexpr int16_t kToolRowH = 72;
+// Where the sheet meets the page.
+constexpr int kSheetRule = 4;
 constexpr int kToolCount = 3;
 // Bottom sheet height for the panels. ListNav fits whole rows in the remaining
 // list area; any spare pixels stay between the list and the switcher.
@@ -122,34 +123,21 @@ void ReaderToolbarUi::screenFn(UiScreen& screen, void* user) {
   }
 }
 
-// The Contents / Text / More row: three equal slots, an icon centred in each,
-// the active one inside an outline pill (the theme's control radius). Each
-// slot is registered as one tap target, so the row stays light (no filled
-// tiles, no labels -- the glyphs carry the meaning).
+// The Contents / Text / More row: three separate keys (see SeparateKey.h).
 void ReaderToolbarUi::buildToolRow(UiScreen& screen, const fui::LayoutAnchor anchor, const int16_t sideInset) {
-  const auto& tokens = screen.theme();
-  const fui::BitmapRef icons[kToolCount] = {fui::bitmapFromIcon(icon_reader_contents_24),
-                                            fui::bitmapFromIcon(icon_reader_text_24),
-                                            fui::bitmapFromIcon(icon_reader_more_24)};
-  // sideInset absorbs the difference between the two hosts' content bands
-  // (the toolbar's is spaceLg-inset, the panel's is full width): the slots
-  // must land on the same x either way, or the icons jump when a tap swaps
-  // the toolbar for a panel.
+  const char* const labels[kToolCount] = {tr(STR_TOOL_CONTENTS), tr(STR_TOOL_TEXT), tr(STR_TOOL_MORE)};
+  constexpr KeyMark kMarks[kToolCount] = {KeyMark::Page, KeyMark::Letter, KeyMark::Cross};
+  // sideInset absorbs the difference between the two hosts' content bands, so
+  // the keys do not move when a tap swaps the toolbar for a panel.
   const fui::Rect row = screen.take(anchor, kToolRowH).inset(fui::Insets{0, sideInset, 0, sideInset});
-  const int16_t slotW = static_cast<int16_t>(row.width / kToolCount);
-  // Theme radius as-is (the frontlight panel pattern); the fill clamps to
-  // the shape's own height so round themes cannot overshoot.
-  const uint8_t pillRadius = tokens.controlRadius;
+  const int width = (row.width - (kToolCount - 1) * separate_key::kGap) / kToolCount;
   for (int i = 0; i < kToolCount; ++i) {
-    const fui::Rect slot{static_cast<int16_t>(row.x + slotW * i), row.y, slotW, row.height};
-    if (i == model_.activeTool) {
-      screen.target().stroke(slot.inset(fui::Insets{4, kToolPillInset, 4, kToolPillInset}),
-                             fui::Paint::solid(fui::Color::Black), 2, pillRadius);
-    }
-    const fui::Rect iconRect{static_cast<int16_t>(slot.x + (slot.width - 24) / 2),
-                             static_cast<int16_t>(slot.y + (slot.height - 24) / 2), 24, 24};
-    screen.target().bitmap(iconRect, icons[i], fui::BitmapMode::Center);
-    screen.frame().hit(slot, ACTION_TOOL, static_cast<int16_t>(i), fui::InputTouch);
+    const Rect key{row.x + i * (width + separate_key::kGap), row.y, width, row.height};
+    separate_key::drawOutline(renderer_, key, i == model_.activeTool);
+    separate_key::drawLabel(renderer_, key, labels[i]);
+    separate_key::drawMark(renderer_, key, kMarks[i]);
+    screen.frame().hit(fui::Rect{static_cast<int16_t>(key.x), row.y, static_cast<int16_t>(width), row.height},
+                       ACTION_TOOL, static_cast<int16_t>(i), fui::InputTouch);
   }
 }
 
@@ -173,6 +161,7 @@ void ReaderToolbarUi::buildToolbar(UiScreen& screen) {
   const int16_t grabberBand =
       static_cast<int16_t>(sheetProps.grabberMargin + sheetProps.grabberHeight + sheetProps.grabberInset);
   screen.sheet(sheetProps, static_cast<int16_t>(contentH + grabberBand));
+  renderer_.fillRect(0, screen.body().y - grabberBand, renderer_.getScreenWidth(), kSheetRule, true);
   screen.insetContent(fui::Insets{0, tokens.spaceLg, 0, tokens.spaceLg});
   screen.spacer(tokens.spaceMd);
 
@@ -183,16 +172,7 @@ void ReaderToolbarUi::buildToolbar(UiScreen& screen) {
     stepProps_.icon = fui::bitmapFromIcon(icon_reader_back_24);
     stepProps_.action = ACTION_PREV;
     stepProps_.inputMask = fui::InputTouch;
-    stepProps_.styles.explicitlySet = true;
-    stepProps_.styles.normal.background = fui::Paint::solid(fui::Color::White);
-    stepProps_.styles.normal.foreground = fui::Paint::solid(fui::Color::Black);
-    stepProps_.styles.normal.border = fui::Paint::solid(fui::Color::Black);
-    stepProps_.styles.normal.borderWidth = 1;
-    stepProps_.styles.normal.radius = tokens.controlRadius;
-    stepProps_.styles.selected = stepProps_.styles.normal;
-    stepProps_.styles.focused = stepProps_.styles.normal;
-    stepProps_.styles.disabled = stepProps_.styles.normal;
-    stepProps_.styles.active = stepProps_.styles.normal;
+    stepProps_.styles = separate_key::styles();
     stepProps_.styles.active.background = fui::Paint::solid(fui::Color::Black);
     stepProps_.styles.active.foreground = fui::Paint::solid(fui::Color::White);
     screen.button(stepProps_, fui::Rect{band.x, band.y, kScrubButton, kScrubButton});
@@ -256,7 +236,7 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
   const int16_t titleH = screen.target().lineHeight(tokens.titleText.font);
   const int16_t rowH =
       model_.denseRows ? static_cast<int16_t>(UITheme::getInstance().getMetrics().listRowHeight) : tokens.rowHeight;
-  const int16_t rowGap = model_.denseRows ? tokens.listRowGap : std::max(tokens.listRowGap, tokens.listTouchRowGap);
+  const int16_t rowGap = separate_key::kGap;
   const int16_t rowStride = static_cast<int16_t>(rowH + rowGap);
   const int16_t grabberBand =
       static_cast<int16_t>(sheetProps.grabberMargin + sheetProps.grabberHeight + sheetProps.grabberInset);
@@ -272,6 +252,7 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
   if (model_.itemCount > 0 && sheetRows > model_.itemCount) sheetRows = model_.itemCount;
   if (sheetRows < 1) sheetRows = 1;
   screen.sheet(sheetProps, static_cast<int16_t>(chrome + sheetRows * rowStride - rowGap));
+  renderer_.fillRect(0, screen.body().y - grabberBand, renderer_.getScreenWidth(), kSheetRule, true);
   // No blanket side inset: Screen::list() draws in the content band, and the
   // scroll track must reach the sheet's edge like a full-screen list's does.
   // The title insets itself; the rows inset via rowInset below.
@@ -300,12 +281,14 @@ void ReaderToolbarUi::buildPanel(UiScreen& screen) {
   listProps_.toggleHeight = 28;
   // Keep labels and values inside the theme's selection shape.
   listProps_.labelText = tokens.bodyText;
-  listProps_.sidePadding = tokens.listSidePadding;
+  listProps_.sidePadding = separate_key::kPad;
   // The list band spans the sheet's full width -- the scroll track hugs the
   // panel edge (theme bezel inset included) exactly like a full-screen list.
   // rowInset pulls the rows back to the title's spaceLg alignment.
   listProps_.rowInset = tokens.spaceLg;
   listProps_.scrollIndicator = false;  // the chunked page bar stands in for it
+  listProps_.rowStyles = separate_key::styles();
+  listProps_.rowRadius = separate_key::kRadius;
   const fui::Rect listRect = screen.body();
   const int count = std::max(0, model_.itemCount);
   // The nav owns selection + viewport (same fui::ListNav idiom as the list

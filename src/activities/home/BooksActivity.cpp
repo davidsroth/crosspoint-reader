@@ -32,8 +32,10 @@
 #include "util/BookCacheUtils.h"
 #include "util/BookProgress.h"
 #include "util/GlyphLibrary.h"
+#include "util/JsonFile.h"
 #include "util/LibrarianArt.h"
 #include "util/OpdsFilename.h"
+#include "util/PreferPsram.h"
 
 namespace {
 constexpr char SHELF_CACHE[] = "/.crosspoint/librarian_shelf.json";  // so the list shows without Wi-Fi
@@ -107,34 +109,6 @@ std::string matchKey(const std::string& title, const std::string& author) {
   return titlePart + '\t' + authorPart;
 }
 
-// Feeds ArduinoJson from a file, so a large one is never also held as text. Storage.readFile stops at 50,000 bytes.
-struct JsonFileReader {
-  HalFile& file;
-  char buffer[256];
-  int at = 0, end = 0;
-  int read() {
-    if (at >= end) {
-      end = file.read(buffer, sizeof(buffer));
-      at = 0;
-      if (end <= 0) return -1;
-    }
-    return static_cast<unsigned char>(buffer[at++]);
-  }
-  size_t readBytes(char* out, const size_t length) {
-    size_t done = 0;
-    for (int c = 0; done < length && (c = read()) >= 0; ++done) out[done] = static_cast<char>(c);
-    return done;
-  }
-};
-
-template <typename... Options>
-bool parseJsonFile(const char* path, JsonDocument& doc, Options... options) {
-  HalFile file;
-  if (!Storage.openFileForRead("BOOKS", path, file)) return false;
-  JsonFileReader reader{file, {}};
-  return deserializeJson(doc, reader, options...) == DeserializationError::Ok;
-}
-
 std::string surnameKey(const std::string& author) {
   const size_t space = author.find_last_of(' ');
   return lower(space == std::string::npos ? author : author.substr(space + 1) + author);
@@ -187,6 +161,7 @@ void BooksActivity::loadShelf() {
     book.author = entry["author"] | "";
     book.art = entry["art"] | 0U;
     book.cover = (entry["cover"] | 0) != 0;
+    book.aside = (entry["aside"] | 0) != 0;
     if (!book.id.empty() && !book.title.empty()) books.push_back(std::move(book));
   }
 }
@@ -272,6 +247,10 @@ void BooksActivity::findOnCard() {
     if (!index.readAuthor(reader->record, author)) author.clear();
     if (std::any_of(books.begin(), books.end(), [&path](const Book& book) { return book.path == path; })) continue;
     const std::string key = matchKey(title, author);
+    // A second copy of a set-aside book is hidden with it.
+    bool aside = false;
+    for (size_t j = 0; !key.empty() && !aside && j < keys.size(); ++j) aside = books[j].aside && keys[j] == key;
+    if (aside) continue;
     size_t i = 0;
     while (i < keys.size() && (key.empty() || !books[i].path.empty() || keys[i] != key)) ++i;
     if (i < keys.size()) {
@@ -472,8 +451,11 @@ Rect BooksActivity::backArea() const {
 
 void BooksActivity::reload() {
   const unsigned long start = millis();
+  const PreferPsram psram;
   loadShelf();
   findOnCard();
+  // Only now: matching them first keeps their files from showing as books found on the card.
+  books.erase(std::remove_if(books.begin(), books.end(), [](const Book& book) { return book.aside; }), books.end());
   applySort();
   // Read over serial to benchmark the Library.
   LOG_INF("BOOKS", "load: %lu ms, %zu books, min free heap %zu", millis() - start, books.size(),
@@ -870,15 +852,19 @@ void BooksActivity::refresh() {
   const std::string staged = std::string(SHELF_CACHE) + ".part";
   bool fetched = false;
   if (LibrarianAskActivity::loadConfig(url, token)) {
-    fetched = HttpDownloader::downloadToFile(url + "/v1/shelf", staged, nullptr, nullptr, "", "",
+    fetched = HttpDownloader::downloadToFile(url + "/v1/shelf?aside=1", staged, nullptr, nullptr, "", "",
                                              {{"Authorization", "Bearer " + token}}) == HttpDownloader::OK;
   }
   // Art stamps from the last list, to tell which images changed.
   std::vector<std::pair<std::string, uint32_t>> before;
-  before.reserve(books.size());
-  for (const auto& book : books) before.emplace_back(book.id, book.art);
+  {
+    const PreferPsram psram;
+    before.reserve(books.size());
+    for (const auto& book : books) before.emplace_back(book.id, book.art);
+  }
 
   if (fetched) {
+    const PreferPsram psram;
     // Keep the last good list unless this is a whole JSON array. Only the ids are held while checking.
     JsonDocument filter, ids;
     filter[0]["id"] = true;
@@ -898,6 +884,7 @@ void BooksActivity::refresh() {
       if (same && Storage.exists(librarianArt::sidecarPath(book.path).c_str())) continue;
       if (librarianArt::fetch(url, token, book.path, book.title, book.author) == librarianArt::Result::Failed) break;
     }
+    librarianArt::syncDefaults(url, token);
   }
   status = fetched ? "" : "no connection";
   requestUpdate();

@@ -29,6 +29,7 @@
 #include "WifiCredentialStore.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/ClipSelectionActivity.h"
+#include "activities/reader/ReaderUtils.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/ChunkedScrollbar.h"
 #include "components/SeparateKey.h"
@@ -87,8 +88,13 @@ constexpr LibrarianPrompt kFollowUp[] = {
      KeyMark::Diamond},
 };
 
-constexpr LibrarianPrompt kMeaning = {StrId::STR_ASK_MEANING,
-                                      "Explain what the selected word means here, in two or three sentences."};
+// "Explain" for a single selected word. It stands in for the passage's own explain key.
+constexpr LibrarianPrompt kExplainWord = {
+    StrId::STR_ASK_EXPLAIN,
+    "Explain the selected word as it is used here. Start with what it means in this sentence, then add only what is "
+    "needed to see why it is used, such as an older or technical sense, a reference or a foreign phrase. Two or three "
+    "sentences. Do not give away anything past what I have read.",
+    KeyMark::Dot};
 
 // The question still waiting for its answer. Kept past the activity, so asking it again
 // (Retry, the Wi-Fi fallback, or reopening the sheet) asks the server for the same answer.
@@ -105,7 +111,8 @@ constexpr int kKeyPad = separate_key::kPad;
 constexpr int kQuoteMaxLines = 4;  // of the highlighted passage, above the answer
 constexpr int kQuoteRuleW = 3;
 constexpr int kQuoteIndent = 16;
-constexpr int kAnswerCueH = 132;                     // page number and the Done / Follow up keys under the text
+constexpr int kAnswerCueH = 132;                     // the Done / Follow up keys under the text
+constexpr int kFlatBarBand = 16;                     // added when the page bar lies over those keys
 constexpr int kFollowUpTapH = kKeyH + kSheetMargin;  // a tap this close to the bottom opens the follow-ups
 
 bool isSingleWord(const std::string& s) {
@@ -186,11 +193,15 @@ LibrarianAskActivity::Sheet LibrarianAskActivity::computeSheet() const {
   if (followUp) {
     for (const auto& p : kFollowUp) add(p);
   } else {
-    if (isSingleWord(ctx.selection)) add(kMeaning);
+    const bool word = isSingleWord(ctx.selection);
+    if (word) add(kExplainWord);
+    const auto addPassage = [&](const LibrarianPrompt& p) {
+      if (!word || p.label != StrId::STR_ASK_EXPLAIN) add(p);
+    };
     if (fiction) {
-      for (const auto& p : kFiction) add(p);
+      for (const auto& p : kFiction) addPassage(p);
     } else {
-      for (const auto& p : kNonfiction) add(p);
+      for (const auto& p : kNonfiction) addPassage(p);
     }
   }
   const Rect area = UITheme::getContentArea(renderer);
@@ -279,15 +290,46 @@ Rect LibrarianAskActivity::answerArea() const {
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
   top += SETTINGS.screenMargin;
   left += SETTINGS.screenMargin;
-  right = std::max(right + SETTINGS.screenMargin, chunked_scrollbar::kWidth + 8);  // clear of the page bar
+  right += SETTINGS.screenMargin;
+  if (!wide()) right = std::max(right, chunked_scrollbar::kWidth + 8);  // clear of the page bar
   return Rect{left, top, renderer.getScreenWidth() - left - right,
-              renderer.getScreenHeight() - top - bottom - kAnswerCueH};
+              renderer.getScreenHeight() - top - bottom - kAnswerCueH - (wide() ? kFlatBarBand : 0)};
 }
 
+// Down the right edge, or on a wide screen across the page just above the keys.
 Rect LibrarianAskActivity::answerScrollTrack() const {
+  if (wide()) {
+    return Rect{kSheetMargin, renderer.getScreenHeight() - kFollowUpTapH - kFlatBarBand,
+                renderer.getScreenWidth() - 2 * kSheetMargin, chunked_scrollbar::kWidth};
+  }
   const Rect area = answerArea();
   return Rect{renderer.getScreenWidth() - chunked_scrollbar::kWidth - 4, area.y, chunked_scrollbar::kWidth,
               area.height};
+}
+
+// Lays the screen out again after the device turns, staying at the same place in the answer.
+void LibrarianAskActivity::turn() {
+  RenderLock lock;
+  const auto linesBefore = [this](const int page) {
+    size_t lines = 0;
+    for (int i = 0; i < page && i < static_cast<int>(answerPages.size()); ++i) lines += answerPages[i].size();
+    return lines;
+  };
+  const size_t at = linesBefore(currentPage);
+  const size_t total = linesBefore(static_cast<int>(answerPages.size()));
+  shownOrientation = SETTINGS.orientation;
+  ReaderUtils::applyOrientation(renderer, shownOrientation);
+  backdrop.reset();  // drawn for the old shape
+  selectionPages.clear();
+  if (!answerPages.empty()) {
+    repaginateAnswer();
+    const size_t line = total ? at * linesBefore(static_cast<int>(answerPages.size())) / total : 0;
+    currentPage = 0;
+    while (currentPage + 1 < static_cast<int>(answerPages.size()) && linesBefore(currentPage + 1) <= line) {
+      ++currentPage;
+    }
+  }
+  requestUpdate();
 }
 
 int LibrarianAskActivity::answerLineHeight() const {
@@ -335,6 +377,7 @@ void LibrarianAskActivity::onEnter() {
   prewarmStartedAt = 0;
   prewarmSsid.clear();
   phase = Phase::PickPrompt;
+  shownOrientation = SETTINGS.orientation;
   bleWaiting = false;
   wifiOnly = false;
   bleCompanion.setCurrentBook(ctx.bookTitle, ctx.bookAuthor, ctx.progress);
@@ -1158,6 +1201,10 @@ void LibrarianAskActivity::loop() {
       requestUpdate();
     }
   }
+
+  // The first sheet lies over a picture of the book page, so it waits until there is an answer to turn.
+  const bool overBook = phase == Phase::PickPrompt && turns.empty();
+  if (SETTINGS.orientation != shownOrientation && !overBook && phase != Phase::Art) return turn();
 
   if (bleWaiting) {
     loopPhoneWait();

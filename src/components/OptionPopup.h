@@ -9,6 +9,7 @@
 
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
 
@@ -241,6 +242,15 @@ class OptionPopup {
     props.styles.disabled = props.styles.normal;
     props.buttonHeight =
         fui::clampI16(target.lineHeight(fui::GfxRendererTarget::FONT_BODY) + metrics.optionPopupSelectionVPadding * 2);
+    // Touch boards: the choices are separate keys.
+    if (device.hasTouch) {
+      props.buttonStyles = separate_key::styles();
+      props.gap = separate_key::kGap;
+      props.buttonHeight = std::max<int16_t>(props.buttonHeight, separate_key::kLandscapeHeight);
+      props.styles.normal.radius = separate_key::kRadius;
+      props.styles.normal.borderWidth = 4;
+      props.styles.selected = props.styles.focused = props.styles.active = props.styles.disabled = props.styles.normal;
+    }
 
     // Fixed fraction of the screen, clamped by the theme's side margins. A
     // button label has one line and is cut off when it is too wide.

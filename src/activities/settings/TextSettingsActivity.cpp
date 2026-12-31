@@ -18,6 +18,7 @@
 #include "SettingLabels.h"
 #include "SettingsList.h"
 #include "TextSettingsPreview.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -265,6 +266,16 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
   // maxLines=2 also marks the style explicitly set (see SettingsActivity).
   props.labelText = screen.theme().smallText;
   props.labelText.maxLines = 2;
+#if FREEINK_DEVICE_PICCO
+  if (mappedInput.hasTouch()) {
+    // The reader opens this as its font picker: rows are separate keys, as in its panels.
+    props.rowStyles = separate_key::styles();
+    props.rowRadius = separate_key::kRadius;
+    props.rowGap = separate_key::kGap;
+    props.rowInset = separate_key::kMargin;
+    props.sidePadding = separate_key::kPad;
+  }
+#endif
   syncTabListViewport(screen, props);
   screen.list(props);
 }

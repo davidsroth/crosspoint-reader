@@ -86,6 +86,8 @@ class LibrarianAskActivity final : public Activity {
   void drawAnswerPage();
   Rect answerScrollTrack() const;
   Rect answerArea() const;
+  bool wide() const { return renderer.getScreenWidth() > renderer.getScreenHeight(); }
+  void turn();
   int answerLineHeight() const;
   int quoteHeight() const;
   void showFollowUp();
@@ -151,6 +153,7 @@ class LibrarianAskActivity final : public Activity {
   uint32_t pendingNestedStart = 0;  // where that highlight sits in the laid-out answer
   uint32_t pendingNestedEnd = 0;
   int currentPage = 0;
+  uint8_t shownOrientation = 0;
   bool wifiWasOffOnEntry = false;
   std::string artStatus;
   std::string artNote;

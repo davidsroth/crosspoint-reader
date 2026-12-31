@@ -6,6 +6,7 @@
 #include <cassert>
 
 #include "MappedInputManager.h"
+#include "components/SeparateKey.h"
 #include "components/UITheme.h"
 
 namespace fui = freeink::ui;
@@ -97,6 +98,25 @@ void UiTabListActivity::syncTabListViewport(UiScreen& screen, fui::ListProps& pr
 
 void UiTabListActivity::buildTabBar(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
+
+#if FREEINK_DEVICE_PICCO
+  // The tabs are separate keys, the open one with the thick outline.
+  if (mappedInput.hasTouch()) {
+    const fui::Rect band = screen.takeTop(separate_key::kLandscapeHeight + 2 * separate_key::kGap);
+    const int count = tabCount();
+    const int width = (band.width - 2 * separate_key::kMargin - (count - 1) * separate_key::kGap) / std::max(1, count);
+    for (int i = 0; i < count; i++) {
+      const Rect key{band.x + separate_key::kMargin + i * (width + separate_key::kGap), band.y + separate_key::kGap,
+                     width, separate_key::kLandscapeHeight};
+      separate_key::drawOutline(renderer, key, activeTab() == i);
+      separate_key::drawLabel(renderer, key, tabLabel(i));
+      screen.frame().hit(fui::Rect{static_cast<int16_t>(key.x), static_cast<int16_t>(key.y),
+                                   static_cast<int16_t>(key.width), static_cast<int16_t>(key.height)},
+                         ACTION_TAB, static_cast<int16_t>(i), fui::InputTouch);
+    }
+    return;
+  }
+#endif
 
   // Tabs. The selected pill dims to a dither when the selection is down in
   // the list (the legacy focused/unfocused tab distinction).

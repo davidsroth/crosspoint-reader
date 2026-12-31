@@ -26,6 +26,7 @@ class BooksActivity final : public Activity {
     std::string id, title, author, path;  // id is empty for a book only on the card, path until it is on it
     uint32_t art = 0;
     bool cover = false;     // the server has a thumbnail
+    bool aside = false;     // set aside on the server: hidden, along with any copy on the card
     int progress = -1;      // PROGRESS_UNREAD until the book has been on screen
     bool ownFile = false;   // path is where this server book downloads to, not a title and author match
     bool finished = false;  // marked by hand, or read to the end
